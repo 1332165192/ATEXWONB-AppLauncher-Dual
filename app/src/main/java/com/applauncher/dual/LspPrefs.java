@@ -299,6 +299,32 @@ public class LspPrefs {
         return activatedAt(c, pkg) > 0;
     }
 
+    /** 取消勾选时抹掉这个模块的「已激活」记录，避免界面还挂着蓝色的已加载 */
+    public static void clearActivated(Context c, String pkg) {
+        File f = markerFile(c);
+        if (!f.isFile() || pkg == null) return;
+        try {
+            java.util.List<String> keep = new java.util.ArrayList<>();
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(new FileInputStream(f), "UTF-8"));
+            String line;
+            try {
+                while ((line = r.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.isEmpty()) continue;
+                    String[] p = t.split("\t");
+                    if (p.length >= 1 && pkg.equals(p[0])) continue;
+                    keep.add(line);
+                }
+            } finally { r.close(); }
+            java.io.FileOutputStream o = new java.io.FileOutputStream(f, false);
+            StringBuilder sb = new StringBuilder();
+            for (String s : keep) sb.append(s).append('\n');
+            o.write(sb.toString().getBytes());
+            o.flush(); o.close();
+        } catch (Throwable t) { App.log("LspPrefs.clearActivated failed", t); }
+    }
+
     /** 驱动在 loadLegacyModules 之后写的标记，宿主 UI 读它显示「已激活」 */
     public static void clearMarker(Context c) {
         File f = markerFile(c);

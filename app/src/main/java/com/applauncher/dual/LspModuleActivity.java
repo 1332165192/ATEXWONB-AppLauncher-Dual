@@ -46,10 +46,9 @@ public class LspModuleActivity extends Activity {
 
         Button btnAll = findViewById(R.id.btn_all);
         Button btnNone = findViewById(R.id.btn_none);
-        Button btnDone = findViewById(R.id.btn_done);
         btnAll.setOnClickListener(v -> selectAll(true));
         btnNone.setOnClickListener(v -> selectAll(false));
-        btnDone.setOnClickListener(v -> finish());
+        Tabs.bind(this, Tabs.LSP);
 
         updateCount();
         new Thread(() -> {

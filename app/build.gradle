@@ -115,6 +115,8 @@ repositories {
 
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
+    // 只编译期用：Xposed API 占位桩，运行时真正的实现在 NPatch 载荷里（按载荷 ClassLoader 加载）
+    compileOnly files('xposed-api-stub.jar')
     implementation(name:'lib-release', ext:'aar')
     //Android Lib
     implementation 'androidx.percentlayout:percentlayout:1.0.0'

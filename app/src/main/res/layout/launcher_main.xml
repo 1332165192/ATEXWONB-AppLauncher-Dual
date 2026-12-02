@@ -2,119 +2,69 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#FF121212">
+    android:background="#FF121316">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:orientation="vertical"
-        android:gravity="center"
-        android:padding="24dp">
+        android:orientation="vertical">
 
-        <TextView
-            android:id="@+id/tv_selected"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="未选择应用"
-            android:textSize="20sp"
-            android:textStyle="bold"
-            android:textColor="#FFECEFF1"
+    <!-- 页面容器：四个页面叠在这里，切换只做淡入淡出，底部导航始终固定 -->
+    <FrameLayout
+        android:id="@+id/page_container"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <include layout="@layout/page_launch" />
+
+        <include layout="@layout/page_libs" />
+
+        <include layout="@layout/page_lsp" />
+
+        <include layout="@layout/page_settings" />
+
+        <!-- 加载中遮罩：应用列表 / 模块列表扫描时显示 -->
+        <LinearLayout
+            android:id="@+id/busy_overlay"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical"
             android:gravity="center"
-            android:layout_marginBottom="24dp" />
+            android:background="#EE121316"
+            android:visibility="gone">
 
-        <Button
-            android:id="@+id/btn_launch"
-            android:layout_width="220dp"
-            android:layout_height="wrap_content"
-            android:text="启动双开"
-            android:textSize="18sp"
-            android:textColor="#FFFFFFFF"
-            android:backgroundTint="#FF263238"
-            android:layout_marginBottom="12dp" />
+            <ProgressBar
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:indeterminateTint="#FF6AA6FF" />
 
-        <Button
-            android:id="@+id/btn_select"
-            android:layout_width="220dp"
-            android:layout_height="wrap_content"
-            android:text="选择App"
-            android:textSize="18sp"
-            android:textColor="#FFFFFFFF"
-            android:backgroundTint="#FF263238"
-            android:layout_marginBottom="12dp" />
+            <TextView
+                android:id="@+id/tv_busy"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="正在加载应用列表…"
+                android:textColor="#FFEDEFF2"
+                android:textSize="14sp" />
+        </LinearLayout>
+    </FrameLayout>
 
-        <Button
-            android:id="@+id/btn_select_so"
-            android:layout_width="220dp"
-            android:layout_height="wrap_content"
-            android:text="选择SO库"
-            android:textSize="18sp"
-            android:textColor="#FFFFFFFF"
-            android:backgroundTint="#FF263238"
-            android:layout_marginBottom="12dp" />
-
-        <Button
-            android:id="@+id/btn_inject"
-            android:layout_width="220dp"
-            android:layout_height="wrap_content"
-            android:text="注入: 开"
-            android:textSize="16sp"
-            android:textColor="#FF69F0AE"
-            android:backgroundTint="#FF263238"
-            android:layout_marginBottom="12dp" />
-
-        <Button
-            android:id="@+id/btn_lsp"
-            android:layout_width="220dp"
-            android:layout_height="wrap_content"
-            android:text="LSP模块（已选 0）"
-            android:textSize="16sp"
-            android:textColor="#FF80CBC4"
-            android:backgroundTint="#FF263238"
-            android:layout_marginBottom="12dp" />
-
-        <Button
-            android:id="@+id/btn_datadir"
-            android:layout_width="220dp"
-            android:layout_height="wrap_content"
-            android:text="数据目录: 内部私有"
-            android:textSize="14sp"
-            android:textColor="#FF80CBC4"
-            android:backgroundTint="#FF263238"
-            android:layout_marginBottom="12dp" />
-
-        <TextView
-            android:id="@+id/tv_so"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:text="SO: 未选择"
-            android:textSize="13sp"
-            android:textColor="#FF80CBC4"
-            android:gravity="center" />
-
-        <TextView
-            android:id="@+id/tv_info"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:textSize="12sp"
-            android:textColor="#FFB0BEC5"
-            android:gravity="center"
-            android:layout_marginTop="32dp" />
+    <include layout="@layout/view_bottom_tabs" />
     </LinearLayout>
 
-    <!-- 右上角自适应角落：说明 / 关于（手机、平板都在同一角落，内容居中区不受影响） -->
-    <Button
-        android:id="@+id/btn_about"
-        android:layout_width="44dp"
-        android:layout_height="44dp"
-        android:layout_gravity="top|end"
-        android:layout_marginTop="12dp"
-        android:layout_marginEnd="12dp"
-        android:padding="0dp"
-        android:minWidth="0dp"
-        android:minHeight="0dp"
-        android:text="?"
-        android:textSize="18sp"
-        android:textStyle="bold"
-        android:textColor="#FFB0BEC5"
-        android:background="@drawable/bg_about_btn" />
+    <!-- 启动中界面：整屏只有日志，从最下方向上滚；不再有转圈和状态文字 -->
+    <FrameLayout
+        android:id="@+id/launch_overlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF08090B"
+        android:visibility="gone">
+
+        <com.applauncher.dual.LogTickerView
+            android:id="@+id/tv_launch_log"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:layout_gravity="top" />
+    </FrameLayout>
 </FrameLayout>

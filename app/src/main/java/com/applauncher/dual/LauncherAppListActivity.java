@@ -84,12 +84,13 @@ public class LauncherAppListActivity extends Activity {
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, v, pos, id) -> {
             InstalledAppScanner.Entry it = items.get(pos);
+            String apk = it.apkPath;
+            if (apk == null) apk = InstalledAppScanner.findApkPath(this, it.pkg, null);  // 选中时才去找 APK
             Intent result = new Intent();
             result.putExtra(EXTRA_PACKAGE, it.pkg);
             result.putExtra(EXTRA_LABEL, it.label);
-            result.putExtra(EXTRA_APK_PATH, it.apkPath);
-            App.log("AppList selected " + it.pkg + " apk=" + it.apkPath
-                    + " lib=" + (it.libOnDisk || it.libInApk));
+            result.putExtra(EXTRA_APK_PATH, apk);
+            App.log("AppList selected " + it.pkg + " apk=" + apk);
             setResult(RESULT_OK, result);
             finish();
         });
@@ -120,7 +121,7 @@ public class LauncherAppListActivity extends Activity {
 
     private void loadAsync() {
         new Thread(() -> {
-            ArrayList<InstalledAppScanner.Entry> pmList = loadFromPackageManager();
+            final ArrayList<InstalledAppScanner.Entry> pmList = loadFromPackageManager();
             runOnUiThread(() -> {
                 all.clear();
                 all.addAll(pmList);
@@ -129,33 +130,20 @@ public class LauncherAppListActivity extends Activity {
                 refresh();
                 onFirstBatch();
             });
-            // 文件系统扫描只做补充：不覆盖权限列表结果；pm list packages -f 也在其中
-            try {
-                List<InstalledAppScanner.Entry> fs = InstalledAppScanner.scan(getApplicationContext());
-                ArrayList<InstalledAppScanner.Entry> extra = new ArrayList<>();
-                for (InstalledAppScanner.Entry e : fs) {
-                    boolean seen = false;
-                    for (InstalledAppScanner.Entry p : pmList) {
-                        if (e.pkg.equals(p.pkg)) { seen = true; break; }
+            // 只有 PM 完全拿不到时才去扫文件系统（那一步很慢，平时绝不做）
+            if (pmList.isEmpty()) {
+                try {
+                    List<InstalledAppScanner.Entry> fs = InstalledAppScanner.scan(getApplicationContext());
+                    if (!fs.isEmpty()) {
+                        runOnUiThread(() -> {
+                            all.addAll(fs);
+                            sortAll();
+                            refresh();
+                        });
                     }
-                    if (!seen) extra.add(e);
+                } catch (Throwable t) {
+                    App.log("AppList: filesystem fallback FAILED", t);
                 }
-                App.log("AppList: scanner added " + extra.size() + " extra packages");
-                if (!extra.isEmpty()) {
-                    runOnUiThread(() -> {
-                        for (InstalledAppScanner.Entry e : extra) {
-                            boolean seen = false;
-                            for (InstalledAppScanner.Entry p : all) {
-                                if (e.pkg.equals(p.pkg)) { seen = true; break; }
-                            }
-                            if (!seen) all.add(e);
-                        }
-                        sortAll();
-                        refresh();
-                    });
-                }
-            } catch (Throwable t) {
-                App.log("AppList: scanner supplement FAILED", t);
             }
         }, "load-app-list").start();
     }
@@ -290,16 +278,9 @@ public class LauncherAppListActivity extends Activity {
             e.apkPath = ai.sourceDir;
             if (ai.sourceDir != null) e.appDir = new File(ai.sourceDir).getParent();
             e.system = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+            e.nativeLibDir = ai.nativeLibraryDir;
             try { e.label = ai.loadLabel(pm).toString(); } catch (Throwable ignored) { }
-            try { e.icon = ai.loadIcon(pm); } catch (Throwable ignored) { }
-            // lib 直接读手机上已有的 nativeLibraryDir，不复制
-            if (ai.nativeLibraryDir != null) {
-                File d = new File(ai.nativeLibraryDir);
-                File[] sos = d.listFiles((dir, n) -> n.toLowerCase(Locale.US).endsWith(".so"));
-                if (sos != null) {
-                    for (File so : sos) { e.libOnDisk = true; e.soFiles.add(so.getAbsolutePath()); }
-                }
-            }
+            // 图标与 .so 一律懒加载：先出列表，滚动时再补图标，选中时再找库 —— 扫描速度主要省在这里
         }
         map.put(pkg, e);
     }
@@ -349,11 +330,19 @@ public class LauncherAppListActivity extends Activity {
         }
     }
 
+    // 图标懒加载：单线程按需取，取到后用 tag 校验再设置，避免列表复用错位
+    private final java.util.HashMap<String, android.graphics.drawable.Drawable> iconCache =
+            new java.util.HashMap<>();
+    private final java.util.concurrent.ExecutorService iconPool =
+            java.util.concurrent.Executors.newSingleThreadExecutor();
+
     private class AppAdapter extends BaseAdapter {
         @Override public int getCount() { return items.size(); }
         @Override public Object getItem(int p) { return items.get(p); }
         @Override public long getItemId(int p) { return p; }
-        @Override public View getView(int p, View cv, ViewGroup parent) {
+
+        @Override
+        public View getView(int p, View cv, ViewGroup parent) {
             View v = cv;
             if (v == null) {
                 v = LayoutInflater.from(LauncherAppListActivity.this)
@@ -361,16 +350,27 @@ public class LauncherAppListActivity extends Activity {
             }
             InstalledAppScanner.Entry it = items.get(p);
             ImageView iv = v.findViewById(R.id.iv_icon);
-            iv.setImageDrawable(it.icon != null ? it.icon : getPackageManager().getDefaultActivityIcon());
+            iv.setTag(it.pkg);
+            android.graphics.drawable.Drawable cached = iconCache.get(it.pkg);
+            if (cached != null) {
+                iv.setImageDrawable(cached);
+            } else {
+                iv.setImageDrawable(getPackageManager().getDefaultActivityIcon());
+                final String pkg = it.pkg;
+                final ImageView target = iv;
+                iconPool.execute(() -> {
+                    android.graphics.drawable.Drawable d = InstalledAppScanner.iconOf(getApplicationContext(), pkg);
+                    if (d == null) return;
+                    runOnUiThread(() -> {
+                        iconCache.put(pkg, d);
+                        if (pkg.equals(target.getTag())) target.setImageDrawable(d);
+                    });
+                });
+            }
             ((TextView) v.findViewById(R.id.tv_name))
                     .setText((it.label == null ? it.pkg : it.label) + (it.system ? "  [系统]" : ""));
-            String nl = String.valueOf((char) 10);
             StringBuilder sb = new StringBuilder(it.pkg);
-            if (it.apkPath != null) sb.append(nl).append(it.apkPath);
-            sb.append(nl).append("lib: ");
-            if (it.libOnDisk) sb.append("本机 ").append(it.soFiles.size()).append(" 个 .so  ");
-            if (it.libInApk) sb.append("APK内 ").append(it.soInApk.size()).append(" 个 .so");
-            if (!it.libOnDisk && !it.libInApk) sb.append("无");
+            if (it.apkPath != null) sb.append('\n').append(it.apkPath);
             ((TextView) v.findViewById(R.id.tv_pkg)).setText(sb.toString());
             return v;
         }

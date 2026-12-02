@@ -60,21 +60,22 @@ public final class LspVector {
                 Log.w(TAG, "host context is null, skip vector bootstrap");
                 return;
             }
+            // 内置模块：动态库加载器。在 guest Application 创建之前就把库装进目标进程，
+            // 不依赖任何外部工具；总开关 lsp_enabled 关闭时这一步直接不执行。
+            try {
+                SoModule.bootstrap(host, packageName);
+            } catch (Throwable t) {
+                Log.w(TAG, "so module bootstrap failed", t);
+            }
             // 外部数据 IO 重定向：先于 VA 的 redirectSdcardAndroidData 生效（它在本方法返回后才跑）
             redirectExternalStorage(host);
             Set<String> selected = selectedModules(host);
-            if (selected.isEmpty()) {
-                sStarted = true;
-                Log.i(TAG, "no LSP modules selected, skip");
-                return;
-            }
             sStarted = true; // 先置位，防止重入
             // 模块清单由宿主进程在启动前写好（guest 里的 PackageManager 是 VA 虚拟 PM，查不到宿主模块）
             File cfg = new File(host.getFilesDir(), "npatch/modules.txt");
-            if (!cfg.isFile() || cfg.length() == 0) {
-                InjectLog.w(host, "LspVector: modules.txt missing, skip (selected=" + selected + ")");
-                return;
-            }
+
+            // ---------- 载荷总是要装：即使没勾任何 Xposed 模块，
+            // 我们也要它提供的 Java 方法 hook 能力（外部存储虚拟化） ----------
 
             // 载荷解压目录按「APK 最后更新时间」分版本：
             // extractAsset 只在文件不存在时才复制，如果固定用 code_cache/npatch，
@@ -105,8 +106,14 @@ public final class LspVector {
             setStaticField(stub, "dex", readBytes(dexFile));
 
             // 驱动（我们的 LSPApplication 实现）从这几个路径读配置
+            String vsRoot = virtualRoot(host, packageName);
+            if (vsRoot != null) {
+                System.setProperty("applauncher.vs.pkg", packageName);
+                System.setProperty("applauncher.vs.root", vsRoot);
+                ensureSelfModule(host);
+            }
             System.setProperty("applauncher.lsp.cfg", cfg.getAbsolutePath());
-            System.setProperty("applauncher.lsp.log", new File(host.getFilesDir(), "inject.log").getAbsolutePath());
+            System.setProperty("applauncher.lsp.log", LogStore.injectLog(host).getAbsolutePath());
             // 模块配置安全区：模块界面（本进程）和目标进程都读写这里（见 LspPrefs）
             preparePrefs(host);
 
@@ -115,6 +122,17 @@ public final class LspVector {
             InjectLog.w(host, "LspVector: npatch native loaded pkg=" + packageName
                     + " proc=" + processName + " modules=" + selected);
             Log.i(TAG, "npatch native loaded, modules=" + selected);
+
+            // 外部存储 Java 层虚拟化由 ExtStorageModule（本 APK 自带的最小 xposed 模块）完成；
+            // 这里只保证模块清单里有我们自己
+
+            if (selected.isEmpty()) {
+                Log.i(TAG, "no LSP modules selected, storage hooks only");
+                return;
+            }
+            if (!cfg.isFile() || cfg.length() == 0) {
+                InjectLog.w(host, "LspVector: modules.txt missing, skip modules (selected=" + selected + ")");
+            }
         } catch (Throwable t) {
             sFailed = true;
             try {
@@ -125,6 +143,149 @@ public final class LspVector {
     }
 
     // ---------------------------------------------------------------- 外部数据重定向
+
+    /**
+     * 把 ExtStorageHook（Java 层外部存储虚拟化）装进本 guest 进程。
+     * 它必须由「载荷 ClassLoader 的子加载器」加载：APK 里只有 xposed 占位桩，
+     * 真正的 XC_MethodHook/XposedBridge 在载荷里。
+     */
+    /**
+     * 把「我们自己」写进 modules.txt：驱动只有在模块清单非空时才会真正初始化 hook 引擎。
+     * 行格式沿用驱动里的 "pkg\tapkPath"，宿主 APK 自身就带 assets/xposed_init。
+     */
+    private static void ensureSelfModule(Context host) {
+        try {
+            Context hostCtx = hostContext();
+            String apk = hostCtx == null ? null : hostCtx.getPackageCodePath();
+            if (apk == null) return;
+            String hostPkg = hostCtx.getPackageName();
+            File cfg = new File(host.getFilesDir(), "npatch/modules.txt");
+            File dir = cfg.getParentFile();
+            if (dir != null && !dir.isDirectory() && !dir.mkdirs()) return;
+            StringBuilder sb = new StringBuilder();
+            sb.append("# pkg\tapkPath\n");
+            sb.append(hostPkg).append('\t').append(apk).append('\n');
+            if (cfg.isFile()) {
+                for (String line : readLines(cfg)) {
+                    if (line == null) continue;
+                    String t = line.trim();
+                    if (t.isEmpty() || t.startsWith("#")) continue;
+                    if (t.startsWith(hostPkg + "\t")) continue;
+                    sb.append(t).append('\n');
+                }
+            }
+            FileOutputStream out = new FileOutputStream(cfg, false);
+            try {
+                out.write(sb.toString().getBytes("UTF-8"));
+                out.flush();
+            } finally {
+                out.close();
+            }
+            InjectLog.w(host, "LspVector: self module ensured -> " + cfg.getAbsolutePath());
+        } catch (Throwable t) {
+            InjectLog.w(host, "LspVector: ensureSelfModule failed " + t);
+        }
+    }
+
+    private static String[] readLines(File f) {
+        try {
+            byte[] b = readBytes(f);
+            return new String(b, "UTF-8").split("\n");
+        } catch (Throwable t) {
+            return new String[0];
+        }
+    }
+
+    private static void installStorageHooks(Context host, String pkg) {
+        try {
+            if (sPayload == null) return;
+            String root = virtualRoot(host, pkg);
+            if (root == null) return;
+            Context hostCtx = hostContext();
+            String apk = null;
+            if (hostCtx != null) apk = hostCtx.getPackageCodePath();
+            if (apk == null) return;
+            dalvik.system.DexClassLoader cl =
+                    new dalvik.system.DexClassLoader(apk, null, null, sPayload);
+            Class<?> hook = Class.forName("com.applauncher.dual.ExtStorageHook", true, cl);
+            hook.getMethod("install", String.class, String.class).invoke(null, pkg, root);
+            InjectLog.w(host, "LspVector: ExtStorageHook installed root=" + root);
+        } catch (Throwable t) {
+            InjectLog.w(host, "LspVector: ExtStorageHook failed " + Log.getStackTraceString(t));
+        }
+    }
+
+    /** VS 开了就用 VA 记的虚拟卡根，否则按宿主自己的 Android/data/<host>/files/Android_va/<uid> 算 */
+    private static String virtualRoot(Context host, String pkg) {
+        try {
+            Class<?> vsmC = Class.forName("com.lody.virtual.client.ipc.VirtualStorageManager");
+            Object vsm = vsmC.getMethod("get").invoke(null);
+            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, 0);
+            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, 0);
+            if (on instanceof Boolean && (Boolean) on && path instanceof String && !((String) path).isEmpty()) {
+                return (String) path;
+            }
+        } catch (Throwable ignored) { }
+        try {
+            Context hostCtx = hostContext();
+            if (hostCtx != null) {
+                android.content.SharedPreferences p =
+                        hostCtx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE);
+                String custom = p.getString("ext_media_custom_path", "");
+                if (custom != null && !custom.trim().isEmpty()) return custom.trim();
+                if (p.getBoolean("ext_media_dir", false))
+                    return "/storage/emulated/0/Android/media/com.applauncher.dual/0";
+                File ext = hostCtx.getExternalFilesDir(null);
+                if (ext != null) return new File(ext, "Android_va/" + 0).getAbsolutePath();
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    /** 只做诊断：guest 进程里到底看到 VS 开关是啥 */
+    private static void logVSState(Context host, String pkg) {
+        try {
+            Class<?> vsmC = Class.forName("com.lody.virtual.client.ipc.VirtualStorageManager");
+            Object vsm = vsmC.getMethod("get").invoke(null);
+            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, 0);
+            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, 0);
+            InjectLog.w(host, "VS(guest) pkg=" + pkg + " on=" + on + " path=" + path);
+        } catch (Throwable t) {
+            InjectLog.w(host, "VS(guest) query failed: " + t);
+        }
+    }
+
+    /** 诊断：把 NativeEngine 里已登记的重定向表打出来（这个点在 VA 自己 redirect 之前，所以是空的/旧的） */
+    private static void dumpRedirects(Context host, String tag) {
+        try {
+            Class<?> ne = Class.forName("com.lody.virtual.client.NativeEngine");
+            java.lang.reflect.Field f = ne.getDeclaredField("REDIRECT_LISTS");
+            f.setAccessible(true);
+            java.util.List<?> list = (java.util.List<?>) f.get(null);
+            StringBuilder sb = new StringBuilder();
+            if (list != null) {
+                for (Object o : list) {
+                    android.util.Pair<?, ?> p = (android.util.Pair<?, ?>) o;
+                    sb.append(p.first).append(" => ").append(p.second).append(" | ");
+                }
+            }
+            InjectLog.w(host, "REDIRECT[" + tag + "] n=" + (list == null ? -1 : list.size()) + " " + sb);
+        } catch (Throwable t) {
+            InjectLog.w(host, "REDIRECT[" + tag + "] dump failed: " + t);
+        }
+    }
+
+    private static boolean vsEnabled(String pkg) {
+        try {
+            Class<?> vsmC = Class.forName("com.lody.virtual.client.ipc.VirtualStorageManager");
+            Object vsm = vsmC.getMethod("get").invoke(null);
+            Object on = vsmC.getMethod("isVirtualStorageEnable", String.class, int.class).invoke(vsm, pkg, 0);
+            Object path = vsmC.getMethod("getVirtualStorage", String.class, int.class).invoke(vsm, pkg, 0);
+            return on instanceof Boolean && (Boolean) on && path != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
 
     private static volatile boolean sExtRedirected;
 
@@ -147,10 +308,20 @@ public final class LspVector {
         if (sExtRedirected) return;
         sExtRedirected = true;
         try {
+            // VS 开了就别再改 VA 的 context：VA 会走整卡 redirectDirectory 分支，
+            // 再改 getExternalFilesDir 只会把它的物理根算歪
+            if (vsEnabled(host.getPackageName())) {
+                InjectLog.w(host, "LspVector: VS on, skip media wrapper");
+                return;
+            }
             // 默认关闭：Android/media 走 FUSE，LevelDB（Minecraft 存档）在上面会 EINVAL(22)
             // 打不开世界。只有用户在界面上明确切到「外部可见」才启用。
             boolean enabled = host.getSharedPreferences(LspHooks.PREFS, Context.MODE_PRIVATE)
                     .getBoolean("ext_media_dir", false);
+            // 用户填了自定义目录就无条件走重定向（不用再额外打开 media 开关）
+            String customPref = host.getSharedPreferences(LspHooks.PREFS, Context.MODE_PRIVATE)
+                    .getString("ext_media_custom_path", "");
+            if (customPref != null && !customPref.trim().isEmpty()) enabled = true;
             if (!enabled) {
                 InjectLog.w(host, "LspVector: ext data stays in app-private dir (adaptive)");
                 return;
@@ -162,6 +333,18 @@ public final class LspVector {
             if (cur == null) cur = host;
 
             File mediaRoot = null;
+            // 用户在设置里填的自定义目录优先（绝对路径，能创建/能写就用）
+            String custom = host.getSharedPreferences(LspHooks.PREFS, Context.MODE_PRIVATE)
+                    .getString("ext_media_custom_path", "");
+            if (custom != null && !custom.trim().isEmpty()) {
+                File c = new File(custom.trim());
+                if (c.isDirectory() || c.mkdirs()) {
+                    mediaRoot = c;
+                    InjectLog.w(host, "LspVector: ext redirect -> custom " + c.getAbsolutePath());
+                } else {
+                    InjectLog.w(host, "LspVector: custom dir unusable, fallback media " + custom);
+                }
+            }
             // 目标固定为「主包」的 Android/media 目录；64 位进程可能跑在 .ext 包里，
             // 那样它自己的 media 目录会是 com.applauncher.dual.ext，所以先把后缀剥掉。
             String hostPkg = host.getPackageName();
@@ -169,7 +352,7 @@ public final class LspVector {
                 hostPkg = hostPkg.substring(0, hostPkg.length() - 4);
             }
             File ext = android.os.Environment.getExternalStorageDirectory();
-            if (ext != null && hostPkg != null) {
+            if (mediaRoot == null && ext != null && hostPkg != null) {
                 File p = new File(ext, "Android/media/" + hostPkg);
                 if (p.isDirectory() || p.mkdirs()) mediaRoot = p;
             }

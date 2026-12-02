@@ -1,101 +1,69 @@
-# 直装分身 (AppLauncher Dual)
+# 直装分身（AppLauncher-Dual）
 
-一个基于 VirtualApp 的「单分身」启动器：**不用打包目标 APK**，直接把已安装的游戏/应用克隆进沙箱里跑，可选开启 Xposed / LSPosed 模块，并可给目标进程注入自定义原生库（`.so`）。
+基于 VirtualApp（VA 14）改造的**免 root** 单分身启动器：不用重打包、不用改签名，直接选一个已安装的 APK 就能在虚拟环境里再跑一份，并支持 SO 注入、LSPosed 模块加载。
 
-- 应用名：直装分身
-- 包名：`com.applauncher.dual`
-- 作者：**BY: ATEXWONB**
+- 宿主包名：`com.applauncher.dual`
+- 目标平台：Android 10 ~ Android 16（arm64-v8a），已在 Android 16 / HyperOS 3 平板实机验证
+- 免 root：所有能力都在应用自己的沙箱内完成
 
-> 本项目仅供学习与技术研究使用。请勿用于绕过付费、外挂、盗号等任何违法用途。
+## 功能
 
-## 特性
+- **直装分身**：列表里选 APK，免拷贝安装，启动即分身（单分身 / user0）
+- **外部存储重定向（核心）**：guest 看到的 `/sdcard`、`/storage/emulated/0`、`/mnt/sdcard` 全部落到启动器自己的虚拟卡根，根下统一 `Android/{data,media,obb}/<包名>`
+  - Java 层：hook `ContextImpl` 的 `getExternalFilesDir(s)`、`getExternalCacheDir(s)`、`getObbDir(s)`、`getExternalMediaDirs`、`Environment.getExternalStorageDirectory/getExternalStoragePublicDirectory`，以及 `java.io.File` 全部构造函数
+  - Native 层：`libvaio.so` 扫描 `/proc/self/maps`，对全部非系统 `.so` 打 GOT 导入表，改写 `open/openat/stat/lstat/access/faccessat/mkdir/mkdirat/rename/renameat/unlink/unlinkat/opendir`
+  - 全自动适配：任何 App 都不用单独配置
+  - 不建软链接，不依赖 root
+- **三种数据目录可选**（设置页可切）
+  - `Android/data`（默认，兼容最好）
+  - `Android/media`（电脑 / 文件管理器可直接打开，LevelDB 类存档可能报警）
+  - 自定义绝对路径（media 模式下生效）
+  - 设置页会显示「当前生效：<完整路径>」
+- **SO 注入**：内置 / 外置 `.so` 顺序加载，可配置延迟（2s~7s）
+- **LSPosed 模块**：内置 Vector 载荷，免装框架即可加载模块
+- **模拟定位**：给分身内的 App 喂自定义经纬度
 
-| 能力 | 说明 |
-| --- | --- |
-| 免打包分身 | 直接以 guest 形式启动已安装的 APK，原包不动、不重签 |
-| Xposed | 在 guest 进程内注入 `LspVector` 载荷，兼容 legacy Xposed API 与 modern 101/102（LSPosed 模块） |
-| SO 注入 | 支持内置 `libmcmod.so` 或用户自选 `.so`，在 guest 进程 `System.load` 加载 |
-| 架构校验 | 加载前读 ELF `e_machine`，架构不匹配自动跳过并写日志，避免全架构包崩溃 |
-| 数据目录 | 默认走沙箱外部目录 `Android/data/com.applauncher.dual/...`（Minecraft 等可正常读写存档）；另有「媒体目录」开关，落到文件管理器可见的 `Android/media/...` |
-
-### 关于数据目录（重要）
-
-两条外部路径在 Android 11+ 的 FUSE 语义下并不等价：
-
-- `Android/data/com.applauncher.dual/files/Android_va/0/Android/data/<guestPkg>/` —— 绕过 MediaProvider FUSE，LevelDB 的 `fcntl` 锁、`fsync`、`O_DIRECT` 语义正常，**Minecraft 能进世界**。
-  - 缺点：普通文件管理器看不到该目录。
-- `Android/media/com.applauncher.dual/...` —— 文件管理器可见，但走 MediaProvider FUSE，LevelDB 打开会报 `IO error: Error: generic: Invalid argument (22)`，**Minecraft 卡在加载世界**。
-
-所以默认值是前者；主界面「数据目录」按钮可以切换并查看说明。
-
-## 目录结构
+## 数据目录结构
 
 ```
-app/                      主模块（启动器 UI、沙箱管理）
-app/sdk/lib-release.aar   沙箱核心（VirtualApp 定制，构建前需打补丁，见下）
-app/src/main/assets/      npatch 载荷（loader.bin / metaloader.dex / libnpatch-*.so）、内置 libmcmod.so
-app/src/main/jni/         各架构原生库
-hooklib/  xposedcompat/  lib/   VA 相关支撑模块
-tools/patch/              AAR 字节码补丁工具（见 scripts/patch_aar.sh）
-scripts/                  构建脚本
+<虚拟卡根>/
+└── Android/
+    ├── data/<包名>/      # files、cache、databases …
+    ├── media/<包名>/
+    └── obb/<包名>/
 ```
+
+默认虚拟卡根：
+
+- data 模式：`/storage/emulated/0/Android/data/com.applauncher.dual/files/Android_va/0`
+- media 模式：`/storage/emulated/0/Android/media/com.applauncher.dual/0`
+
+分身私有目录仍然是 VA 的标准位置：`/data/user/0/com.applauncher.dual/files/vm/data/user/0/<包名>`。
 
 ## 构建
 
-环境：JDK 17、Gradle 7.3.3、Android SDK（compileSdk 见 `app/build.gradle`）、Android NDK（jni 里的原生库需预编译，仓库已带成品）。
-
-关键一步：**`app/sdk/lib-release.aar` 必须先打补丁**，否则 Xposed 注入不生效。补丁做四件事：
-
-1. 在 `VClient#bindApplicationMainThread` 入口插入 `LspVector.onBindApplicationStart`；
-2. 处理微信类加固进程的 hook 入口；
-3. 处理 `:ext` 等多进程入口；
-4. 把 xposed 占位类重命名到 `com.lody.xpstub.xposed/`，避免与真机上的框架冲突。
+要求：JDK 17、Android SDK（platform 33+ / build-tools）、NDK 26.x（编译 native 补丁时用）。
 
 ```bash
-# 1) 打补丁
-bash scripts/patch_aar.sh
-
-# 2) 出单架构包（abi = arm64-v8a | armeabi-v7a | x86 | x86_64）
-ABI_LIST=arm64-v8a MCMOD=on OUTVER=v1.0 bash scripts/build_apk.sh
-
-# 3) 一次出全部 5 个包
-bash scripts/build_all.sh
+# 只打 arm64-v8a
+ABI_LIST=arm64-v8a bash build_arch.sh
+# 产物：out/直装分身-v1.0-arm64-v8a.apk
 ```
 
-`MCMOD=off` 会删掉 `assets/libmcmod.so`（非 arm64 变体用）。`-Pabi=` 由 `app/build.gradle` 读取，用于 `ndk.abiFilters`。
+`app/libs/arm64-v8a/` 下的预编译 `.so`（`libvaio.so`、`libtcore.so`、`libtinjector.so`、`libbytehook.so`、`libshadowhook.so`、`libsoloader.so`）已随仓库提供；`libvaio.so` 的源码在 `engine/vaio.cpp`，改完按 NDK clang++ 重新编译再替换即可。
 
-签名：`scripts/` 里的口令/别名是按本地调试 keystore 写的，自己构建请换成你自己的 keystore。
+## 常见问题
 
-## 发行版里的 5 个 APK
+**Q：为什么不用 root / 软链接？**
+A：软链接在 Android 10+ 的分区存储下容易踩 SELinux 和 `open` 校验；本项目的做法是纯 hook 改写路径，全程在应用权限内。
 
-| 包 | ABI | 内置 `libmcmod.so` | 说明 |
-| --- | --- | --- | --- |
-| `直装分身-v1.0-arm64-v8a.apk` | arm64-v8a | ✅ ARM64 | 绝大多数手机（推荐） |
-| `直装分身-v1.0-armeabi-v7a.apk` | armeabi-v7a | ✅ ARM32 | 老 32 位设备；沙箱可用，模组能加载但偏移按 arm64 反推、无实际效果；npatch 载荷缺失会自动跳过 Xposed 注入 |
-| `直装分身-v1.0-x86.apk` | x86 | ✅ x86 | 模拟器；**沙箱核心库无 x86 版本，无法正常运行**，仅作编译产物保留 |
-| `直装分身-v1.0-x86_64.apk` | x86_64 | ✅ x86_64 | 模拟器；同上，无 x86_64 沙箱库 |
-| `直装分身-v1.0-universal-arm64-v8a,armeabi-v7a,x86,x86_64.apk` | 全架构 | ✅ ARM64（默认） | 一个包装全部 ABI，`libmcmod.so` 默认 ARM64，其他架构进程因 ELF 校验自动跳过 |
+**Q：游戏存档会不会丢？**
+A：存档落在虚拟卡根下，切模式（data ↔ media）等于换了一个卡根，旧存档不会自动搬过去。切换前先把 `<旧根>/Android/data/<包名>` 整个目录拷到新根对应位置。
 
-`libmcmod.so` 来自配套项目 [MCPE-ImGuiMod](https://github.com/ATEXWONB/MCPE-ImGuiMod)；四个架构的 `.so` 已随各架构 APK 打包（universal 仍为 ARM64 默认）。
+**Q：`Android/media` 下多了 `Android/Android/...` 空目录？**
+A：这是 VA 启动阶段按 `root + "/Android"` 建骨架留下的空壳，已由 `ExtRoot` / `ExtStorageHook` 的清扫线程自动删除（只删全空目录，不动数据）。
 
-**动态库加载器**：启动器的动态库注入能力参考/引用了四架构移植版 [TInjector](https://github.com/ATEXWONB/TInjector)（`tinjector` / `libtcore.so` / 四架构预编译产物）。该项目本体 © Mrack，配套 Dobby（Apache-2.0）、ELFIO（MIT）、nlohmann/json（MIT）。
+## 引用与许可
 
-## 腾讯系应用启动提醒
-
-在应用列表选中某个应用后点「启动」，如果包名包含 `tencent`（QQ、微信、腾讯游戏等），会先弹一次风险提示：
-
-> 此程序为腾讯的APP，启动可能会导致您的账号被封号或存在风控不可控因素。
-
-点「仍要启动」才继续，点「取消」不启动。其它应用不受影响；启动失败后的自动重试不会重复弹窗。
-
-## 致谢
-
-- [VirtualApp](https://github.com/asLody/VirtualApp)（本项目沙箱基础）
-- NPatch（Xposed 载荷思路）
-- Dear ImGui（配套 mod 的 UI）
-
-## 许可与第三方代码
-
-- 沙箱内核来自 **VirtualApp**（https://github.com/asLody/VirtualApp ）及其 V14 fork（https://github.com/ServenScorpion/VirtualApp ），均为 **GPL-3.0**；`xposedcompat` 来自 LSPosed。因此本仓库整体按 **GPL-3.0** 发布，根目录 `LICENSE` 为 GPL-3.0 全文。
-- **能否商用**：GPL-3.0 **允许商业使用**，但分发时必须同样以 GPL-3.0 公开完整对应源码；**闭源商用不允许**（除非另行取得 VirtualApp 商业授权，本项目无权代授）。
-- 完整的逐项清单（每个组件、上游仓库、仓库内实际版本、许可、商用条件，以及 Java 依赖表）见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- 上游：[VirtualApp](https://github.com/asLody/VirtualApp) / [VirtualApp14](https://github.com/ServenScorpion/VirtualApp)（GPL-3.0）
+- 本仓库为二次开发版本，同样遵循 GPL-3.0，详见 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`

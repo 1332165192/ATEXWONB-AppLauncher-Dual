@@ -41,15 +41,18 @@ public final class InjectLog {
     }
 
     private static File target(Context ctx) {
+        if (ctx != null) {
+            File f = LogStore.injectLog(ctx);
+            File dir = f.getParentFile();
+            if (dir != null && (dir.isDirectory() || dir.mkdirs())) return f;
+        }
         File[] cands = new File[]{
-                new File("/data/user/0/" + HOST_PKG + "/files/inject.log"),
-                new File("/data/data/" + HOST_PKG + "/files/inject.log"),
-                ctx == null ? null : new File(ctx.getFilesDir(), "inject.log")
+                new File("/data/user/0/" + HOST_PKG + "/cache/log/inject.log"),
+                new File("/data/data/" + HOST_PKG + "/cache/log/inject.log")
         };
         for (File f : cands) {
-            if (f == null) continue;
             File dir = f.getParentFile();
-            if (dir != null && dir.isDirectory()) return f;
+            if (dir != null && (dir.isDirectory() || dir.mkdirs())) return f;
         }
         return null;
     }

@@ -115,17 +115,10 @@ public final class InstalledAppScanner {
         loadLauncherIntent(map, pm);
         // 通道 3：目标包强制补一次
         loadSingle(map, pm, TARGET_PACKAGE);
-        // 通道 4：文件系统兜底（只在前面全都拿不到时才用）
+        // 通道 4：文件系统兜底（PM 完全拿不到时才扫；平时不扫，太慢）
         if (map.isEmpty()) {
             App.log("Scanner: PM returned 0, fallback to filesystem scan");
             for (String root : ROOTS) scanRoot(root, map, pm);
-        } else {
-            // 仍然用文件系统补那些 PM 不给的包（例如分身/隐藏应用），但不覆盖 PM 结果
-            LinkedHashMap<String, Entry> extra = new LinkedHashMap<>();
-            for (String root : ROOTS) scanRoot(root, extra, pm);
-            for (Map.Entry<String, Entry> e : extra.entrySet()) {
-                if (!map.containsKey(e.getKey())) map.put(e.getKey(), e.getValue());
-            }
         }
 
         ArrayList<Entry> out = new ArrayList<>(map.values());
@@ -207,19 +200,36 @@ public final class InstalledAppScanner {
         e.nativeLibDir = ai.nativeLibraryDir;
         e.system = (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
         try { e.label = ai.loadLabel(pm).toString(); } catch (Throwable ignored) { }
-        if (e.icon == null) {
-            try { e.icon = ai.loadIcon(pm); } catch (Throwable ignored) { }
-        }
-        // 直接读系统里已有的 nativeLibraryDir，不复制
-        if (!e.libOnDisk && ai.nativeLibraryDir != null) {
-            File[] sos = new File(ai.nativeLibraryDir)
-                    .listFiles((dir, n) -> n.toLowerCase(Locale.US).endsWith(".so"));
-            if (sos != null) {
-                for (File so : sos) { e.libOnDisk = true; e.soFiles.add(so.getAbsolutePath()); }
+        // 列表阶段不再扫 .so / 图标（那才是慢的根源）。真正需要时调 resolveLibs()/iconOf()
+    }
+
+    /** 需要时再补 .so 信息（磁盘 lib/ 优先，没有才开 APK 扫） */
+    public static void resolveLibs(Entry e) {
+        if (e == null) return;
+        if (e.libOnDisk || e.libInApk) return;
+        try {
+            if (e.nativeLibDir != null) {
+                File[] sos = new File(e.nativeLibDir)
+                        .listFiles((d, n) -> n.toLowerCase(Locale.US).endsWith(".so"));
+                if (sos != null) {
+                    for (File so : sos) { e.libOnDisk = true; e.soFiles.add(so.getAbsolutePath()); }
+                }
             }
+            if (!e.libOnDisk && e.apkPath != null) detectLibsInApk(e, e.apkPath);
+        } catch (Throwable t) {
+            App.log("Scanner: resolveLibs failed for " + e.pkg, t);
         }
-        // APK 内 lib/<abi>/ 只在磁盘上没有 .so 时才扫一遍（省时间）
-        if (!e.libOnDisk && !e.libInApk && e.apkPath != null) detectLibsInApk(e, e.apkPath);
+    }
+
+    /** 需要时再加载图标（列表滚动时用，别在扫描阶段批量加载） */
+    public static Drawable iconOf(Context ctx, String pkg) {
+        try {
+            PackageManager pm = pickPackageManager(ctx);
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            return ai == null ? null : ai.loadIcon(pm);
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     // ===== 文件系统兜底（Android 11+ 基本不可用，只作保险） =====
@@ -420,10 +430,11 @@ public final class InstalledAppScanner {
         return null;
     }
 
-    /** 已安装应用里所有 .so（磁盘 lib/ 与 APK 内 lib/<abi>/ 都列出来） */
+    /** 已安装应用里所有 .so（按需逐个解析，不预扫） */
     public static List<SoItem> listNativeLibs(Context ctx) {
         ArrayList<SoItem> out = new ArrayList<>();
         for (Entry e : scan(ctx)) {
+            resolveLibs(e);
             String shown = e.label == null ? e.pkg : e.label;
             for (String p : e.soFiles) {
                 SoItem i = new SoItem();

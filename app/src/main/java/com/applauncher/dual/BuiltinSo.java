@@ -10,18 +10,16 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 
 /**
- * 内置默认 SO：libmcmod.so 打包在 apk 的 assets 里。
+ * 内置默认库：apk assets 里的 libmcmod.so。
  *
- *  - 默认就是用它，用户不选也能直接启动（不再要求先选库）
- *  - 只在用户明确选了自己的库之后才让位（prefs so_source=custom）
- *  - 释放到 cache/temp.so + files/temp.so，并写 auto_inject.so 标记，
- *    这样 SoBootstrap 在虚拟进程里一定能读到
- *  - apk 升级（lastUpdateTime 变化）后自动重新释放，保证库是新的
+ * 现在不再走 temp.so / auto_inject.so 那一套：
+ * 直接把 assets 里的库释放成 files/libso/libmcmod.so，
+ * 它就变成 libso 目录里的普通一员，跟自定义库一样按目录扫描、按顺序/并发加载、可单独禁用。
  */
 public final class BuiltinSo {
 
     public static final String ASSET = "libmcmod.so";
-    public static final String DISPLAY = "libmcmod.so (内置默认)";
+    public static final String DISPLAY = ASSET + " (内置)";
 
     private static final String PREFS = "launcher_prefs";
     private static final String KEY_SOURCE = "so_source";     // builtin | custom
@@ -55,42 +53,53 @@ public final class BuiltinSo {
         }
     }
 
-    /** 内置库对应的真实文件（释放好之后就是 cache/temp.so） */
+    /** 内置库对应的真实文件（libso 目录里的那份） */
     public static File file(Context ctx) {
-        File cache = new File(ctx.getCacheDir(), "temp.so");
-        if (cache.isFile() && cache.length() > 0) return cache;
-        return new File(ctx.getFilesDir(), "temp.so");
+        return new File(SoStore.soDir(ctx), ASSET);
     }
 
-    /** 保证内置库已经释放到位；用户选了自定义库时不碰它的 temp.so */
+    /** 保证 libso 里有一份最新的内置库；apk 升级后按版本号覆盖 */
     public static File ensure(Context ctx) {
-        File cache = new File(ctx.getCacheDir(), "temp.so");
-        File files = new File(ctx.getFilesDir(), "temp.so");
+        File dst = file(ctx);
         long ver = apkVersion(ctx);
         SharedPreferences p = prefs(ctx);
-
-        if (cache.isFile() && cache.length() > 0 && p.getLong(KEY_SEALED, -1L) == ver) {
-            writeFlag(ctx);
-            App.log("BuiltinSo: already sealed, " + cache.getAbsolutePath()
-                    + " len=" + cache.length() + " ver=" + ver);
-            return cache;
-        }
-
+        cleanupLegacyTemp(ctx);
         try {
-            long n1 = copyAsset(ctx, cache);
-            long n2 = cachedCopy(cache, files);
-            writeFlag(ctx);
+            if (dst.isFile() && dst.length() > 0 && p.getLong(KEY_SEALED, -1L) == ver) {
+                return dst;
+            }
+            long n = copyAsset(ctx, dst);
             p.edit().putLong(KEY_SEALED, ver).putString(KEY_NAME, DISPLAY).apply();
-            App.log("BuiltinSo: sealed asset " + ASSET + " -> " + cache.getAbsolutePath()
-                    + " (" + n1 + " bytes, mirror " + n2 + ") ver=" + ver);
-            return cache;
+            App.log("BuiltinSo: asset " + ASSET + " -> " + dst.getAbsolutePath()
+                    + " (" + n + " bytes) ver=" + ver);
+            return dst;
         } catch (Throwable t) {
-            App.log("BuiltinSo: seal FAILED", t);
-            return file(ctx);
+            App.log("BuiltinSo: release FAILED", t);
+            return dst;
+        }
+    }
+
+    /** 老版本留下来的 temp.so / auto_inject.so 标记一次性清掉，现在完全用不到 */
+    private static void cleanupLegacyTemp(Context ctx) {
+        File[] junk = new File[]{
+                new File(ctx.getCacheDir(), "temp.so"),
+                new File(ctx.getFilesDir(), "temp.so"),
+                new File(ctx.getCacheDir(), "auto_inject.so"),
+                new File(ctx.getFilesDir(), "auto_inject.so"),
+                new File("/data/user/0/com.applauncher.dual/cache/temp.so"),
+                new File("/data/user/0/com.applauncher.dual/files/temp.so"),
+                new File("/data/user/0/com.applauncher.dual/cache/auto_inject.so"),
+                new File("/data/user/0/com.applauncher.dual/files/auto_inject.so")
+        };
+        for (File f : junk) {
+            try { if (f.isFile() && f.delete()) App.log("BuiltinSo: cleaned " + f.getAbsolutePath()); }
+            catch (Throwable ignored) { }
         }
     }
 
     private static long copyAsset(Context ctx, File dst) throws Exception {
+        File dir = dst.getParentFile();
+        if (dir != null && !dir.isDirectory()) dir.mkdirs();
         InputStream in = ctx.getAssets().open(ASSET);
         FileOutputStream out = new FileOutputStream(dst, false);
         byte[] buf = new byte[65536];
@@ -104,37 +113,5 @@ public final class BuiltinSo {
         }
         dst.setReadable(true, false);
         return total;
-    }
-
-    private static long cachedCopy(File src, File dst) {
-        try {
-            if (src.lastModified() == dst.lastModified() && dst.isFile()
-                    && src.length() == dst.length()) return dst.length();
-            InputStream in = new java.io.FileInputStream(src);
-            FileOutputStream out = new FileOutputStream(dst, false);
-            byte[] buf = new byte[65536];
-            long total = 0;
-            int n;
-            try {
-                while ((n = in.read(buf)) > 0) { out.write(buf, 0, n); total += n; }
-            } finally {
-                try { in.close(); } catch (Throwable ignored) { }
-                try { out.flush(); out.close(); } catch (Throwable ignored) { }
-            }
-            dst.setReadable(true, false);
-            return total;
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
-    /** 开关标记两个目录都写，保证虚拟进程无论从哪读都能看到 */
-    public static void writeFlag(Context ctx) {
-        for (File dir : new File[]{ctx.getCacheDir(), ctx.getFilesDir()}) {
-            try {
-                File f = new File(dir, "auto_inject.so");
-                if (!f.exists()) { FileOutputStream o = new FileOutputStream(f); o.write(0); o.close(); }
-            } catch (Throwable t) { App.log("BuiltinSo.writeFlag failed in " + dir, t); }
-        }
     }
 }

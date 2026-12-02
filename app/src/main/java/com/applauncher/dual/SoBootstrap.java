@@ -2,6 +2,7 @@ package com.applauncher.dual;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Process;
 
@@ -25,9 +26,51 @@ public final class SoBootstrap {
     private static final String HOST_PKG = "com.applauncher.dual";
     private static volatile boolean scheduled = false;
 
+    /**
+     * 不再由本启动器加载的库（“外挂/引擎自带”那一套）：
+     * 这些是别的注入框架（AppHidden / VA 自带 / 旧 hook 库）自己塞进进程用的加载器与运行时，
+     * 由它们自己的注入链负责，本启动器只加载用户自己挑的 mod 库，避免两套 loader 互相踩。
+     */
+    private static final String[] ENGINE_LIBS = {
+            "lib6.so", "libcommon-va.so", "libvbox.so", "libmchook.so",
+            "libhookzz.so", "libsubstrate.so", "libsandhook.so", "libfrida-gumjs.so",
+            "libapphidden.so", "libhide.so", "libgameguardian.so", "libgg.so"
+    };
+
+    static boolean isEngineLib(String name) {
+        if (name == null) return false;
+        String n = name.toLowerCase(java.util.Locale.ROOT);
+        for (String s : ENGINE_LIBS) if (n.equals(s)) return true;
+        return false;
+    }
+
+    /** 加载方案：lsp（默认，内置模块）/ xdl（外挂方案，dlopen 直接插） */
+    static boolean isLspEngine(Context ctx) {
+        try {
+            return !"xdl".equals(ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
+                    .getString("so_engine", "lsp"));
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     private SoBootstrap() {}
 
-    /** ASM 注入点：Application.onCreate() 的第一条指令之后执行 */
+    /** 由内置 LSP 模块（SoModule）在 guest 进程里调用：后台按设置加载 files/libso 下的库 */
+    public static void loadInGuest(final Context ctx, final String pkg) {
+        if (scheduled) {
+            App.log("SoBootstrap: loadInGuest 已在加载流程中，跳过 pkg=" + pkg);
+            return;
+        }
+        scheduled = true;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() { deferredLoad(ctx.getApplicationContext()); }
+        }, "so-module-load");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** ASM 注入点：Application.onCreate() 的第一条指令之后执行（LSP 路径没跑到时的兜底） */
     public static void onAppCreate(Context ctx) {
         try {
             String proc = processName(ctx);
@@ -43,6 +86,47 @@ public final class SoBootstrap {
                 return;
             }
             renameProcess(proc);
+            // 在 guest 进程里接管 libc 层 IO（VA 的重定向只管 Java 层，native 读文件会漏）
+            try {
+                String guestPkg = proc;
+                int colon = guestPkg.indexOf(':');
+                if (colon > 0) guestPkg = guestPkg.substring(0, colon);
+                // 进程名可能是宿主自己（VA 改名前），那就从设置里取当前选中的 guest 包名
+                if ("com.applauncher.dual".equals(guestPkg)) {
+                    guestPkg = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
+                            .getString("saved_package", "");
+                }
+                if (guestPkg != null && !guestPkg.isEmpty()) {
+                    VaIO.init(ctx.getApplicationContext(), guestPkg);
+                } else {
+                    App.log("SoBootstrap: guest pkg unknown, vaio skipped");
+                }
+            } catch (Throwable t) {
+                App.log("SoBootstrap: vaio init failed", t);
+            }
+            boolean lspEngine = isLspEngine(ctx);
+            App.log("SoBootstrap: 加载方案=" + (lspEngine ? "LSP模块" : "外挂(dlopen/xDL)"));
+            // LSP 方案：总开关 lsp_enabled 关闭时一律不加载，且由内置模块接管时不重复加载
+            // 外挂方案：不看总开关，直接在本线程把库插进进程
+            boolean lspOn = true;
+            try {
+                lspOn = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
+                        .getBoolean("lsp_enabled", true);
+            } catch (Throwable ignored) { }
+            if (lspEngine && !lspOn) {
+                App.log("SoBootstrap: lsp_enabled=false -> 不加载动态库（内置模块未运行）");
+                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: LSP 总开关关闭");
+                return;
+            }
+            if (AutoHeal.nowNoSo(ctx)) {
+                App.log("SoBootstrap: AutoHeal -> 本次不加载动态库");
+                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 自动修复级别要求不加载库");
+                return;
+            }
+            if (lspEngine && SoModule.isClaimed()) {
+                App.log("SoBootstrap: 内置模块已接管加载 pkg=" + SoModule.claimedPackage());
+                return;
+            }
             if (scheduled) {
                 App.log("SoBootstrap: already scheduled in this process, skip");
                 return;
@@ -121,94 +205,477 @@ public final class SoBootstrap {
     }
 
     private static void deferredLoad(Context ctx) {
-        int delay = 2000;
+        int delay = 3000;   // 用户要求：进程起来后等 3 秒再按顺序加载
+        String mode = "seq";   // seq=顺序(失败也继续) / chain=等上一个成功 / par=并发同时加载
         try {
-            delay = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
-                    .getInt("inject_delay_ms", 2000);
+            SharedPreferences p = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE);
+            delay = p.getInt("inject_delay_ms", 3000);
+            mode = p.getString("so_load_mode", "seq");
+            if (mode == null) mode = "seq";
+            // 主界面的「加载库」开关优先：关掉就什么都不加载
+            if (!p.getBoolean("inject_enabled", true)) {
+                App.log("SoBootstrap: inject_enabled=false -> skip all libs");
+                InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 加载库开关已关闭");
+                return;
+            }
         } catch (Throwable ignored) { }
         try { Thread.sleep(Math.max(0, delay)); } catch (InterruptedException ignored) { }
-        App.log("=== SoBootstrap.deferredLoad begin pid=" + Process.myPid() + " ===");
-        File flag = firstExisting(flagCandidates(ctx));
-        if (flag == null) {
-            App.log("SoBootstrap: no auto_inject.so flag -> skip (no SO selected)");
-            InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: no auto_inject.so flag");
+        App.log("=== SoBootstrap.deferredLoad begin pid=" + Process.myPid() + " delay=" + delay
+                + " mode=" + mode + " ===");
+
+        // 只管 files/libso 目录：内置库也在里面，没有任何清单/临时文件
+        java.util.List<SoStore.Entry> entries;
+        try { entries = SoStore.list(ctx); } catch (Throwable t) { entries = new java.util.ArrayList<>(); }
+        int enabledCount = 0;
+        for (SoStore.Entry e : entries) if (e.enabled) enabledCount++;
+        App.log("SoBootstrap: libso 共 " + entries.size() + " 个，启用 " + enabledCount
+                + " 个，mode=" + mode);
+        InjectLog.w(ctx, "guest pid=" + Process.myPid() + " libso 共 " + entries.size()
+                + " 个（启用 " + enabledCount + "），等 " + delay + "ms，模式=" + mode);
+        if (entries.isEmpty()) {
+            InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: libso 目录没有 .so");
             return;
         }
-        App.log("SoBootstrap: flag=" + flag.getAbsolutePath());
-        File so = newestReadable(soCandidates(ctx));
-        if (so == null) {
-            App.log("SoBootstrap: no readable temp.so -> skip");
-            InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: temp.so missing");
-            return;
+        java.util.List<File> valid = collectEnabled(ctx, entries);
+        int okCount = "par".equals(mode)
+                ? loadParallel(ctx, valid)
+                : loadSequential(ctx, valid, "chain".equals(mode));
+        App.log("SoBootstrap: 加载结束 ok=" + okCount + " 可加载=" + valid.size());
+        InjectLog.w(ctx, "guest pid=" + Process.myPid() + " 结束 ok=" + okCount
+                + " 可加载=" + valid.size());
+        if (SoNative.ready) {
+            SoNative.reportLastCrash(ctx);
+            SoNative.watchCrash(ctx);
         }
-        describeElf(so);
-        // 架构不匹配就别 load：全架构包里内置的是 arm64 库，32 位/x86 进程强载会直接崩
-        int machine = elfMachine(so);
-        if (machine > 0 && !archMatches(machine)) {
-            App.log("SoBootstrap: arch mismatch, skip load machine=0x" + Integer.toHexString(machine)
-                    + " is64=" + Process.is64Bit());
-            InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: arch mismatch 0x"
-                    + Integer.toHexString(machine));
-            return;
+    }
+
+    /** 把清单里「已启用」的库解析成可用文件（含内置库释放、架构校验）；不可用的写日志跳过 */
+    private static java.util.List<File> collectEnabled(Context ctx, java.util.List<SoStore.Entry> entries) {
+        java.util.ArrayList<File> valid = new java.util.ArrayList<>();
+        int total = entries.size();
+        for (int i = 0; i < total; i++) {
+            SoStore.Entry e = entries.get(i);
+            if (!e.enabled) {
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 已禁用，跳过 " + e.name);
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: disabled " + e.name);
+                continue;
+            }
+            if (isEngineLib(e.file) && isLspEngine(ctx)) {
+                // LSP 模块模式下不碰外挂/引擎自带的加载器；外挂方案模式下按原样加载
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 外挂/引擎内置库，LSP 模式不加载 " + e.file);
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: engine-lib " + e.file);
+                continue;
+            }
+            File so = new File(e.absPath(ctx));
+            if (!so.isFile() || so.length() <= 0) {
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 文件不存在 " + e.file);
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: missing " + e.file);
+                continue;
+            }
+            int machine = elfMachine(so);
+            if (machine > 0 && !archMatches(machine)) {
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 架构不符 machine=0x"
+                        + Integer.toHexString(machine) + " is64=" + Process.is64Bit());
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: arch mismatch " + e.name);
+                continue;
+            }
+            describeElf(so);
+            try { so.setReadable(true, false); } catch (Throwable ignored) { }
+            valid.add(so);
         }
-        try { so.setReadable(true, false); } catch (Throwable ignored) { }
-        App.log("SoBootstrap: System.load begin -> " + so.getAbsolutePath());
-        InjectLog.w(ctx, "guest pid=" + Process.myPid() + " LOAD begin " + so.getAbsolutePath()
-                + " len=" + so.length() + " delay=" + delay + "ms");
+        return valid;
+    }
+
+    /** 顺序加载：stopOnFail=true 时「等上一个成功才加载下一个」，失败就停 */
+    private static int loadSequential(Context ctx, java.util.List<File> libs, boolean stopOnFail) {
+        int ok = 0;
+        int total = libs.size();
+        for (int i = 0; i < total; i++) {
+            File so = libs.get(i);
+            try {
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] LOAD begin " + so.getName());
+                loadOne(ctx, so);
+                ok++;
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] load OK " + so.getName());
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] LOAD OK");
+            } catch (Throwable t) {
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] load FAILED", t);
+                InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] LOAD FAILED: " + t);
+                if (stopOnFail) {
+                    App.log("SoBootstrap: chain 模式，第 " + (i + 1) + " 个失败 -> 停止后续加载");
+                    InjectLog.w(ctx, "chain: 第 " + (i + 1) + " 个失败，停止后续");
+                    break;
+                }
+            }
+        }
+        dumpMapsCheck(ctx, libs);
+        return ok;
+    }
+
+    /** 并发加载：所有可用库同时 System.load（省掉逐个之间的时间差） */
+    private static int loadParallel(Context ctx, java.util.List<File> valid) {
+        final int total = valid.size();
+        if (total == 0) return 0;
+        App.log("SoBootstrap: par 模式，同时加载 " + total + " 个库");
+        InjectLog.w(ctx, "par 模式：同时加载 " + total + " 个库");
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(total);
+        final java.util.concurrent.atomic.AtomicInteger ok =
+                new java.util.concurrent.atomic.AtomicInteger(0);
+        for (int i = 0; i < total; i++) {
+            final File so = valid.get(i);
+            final int idx = i;
+            Thread t = new Thread(() -> {
+                try {
+                    InjectLog.w(ctx, "[par " + (idx + 1) + "/" + total + "] LOAD begin " + so.getName());
+                    loadOne(ctx, so);
+                    ok.incrementAndGet();
+                    App.log("SoBootstrap: [par " + (idx + 1) + "/" + total + "] load OK " + so.getName());
+                    InjectLog.w(ctx, "[par " + (idx + 1) + "/" + total + "] LOAD OK");
+                } catch (Throwable th) {
+                    App.log("SoBootstrap: [par " + (idx + 1) + "/" + total + "] load FAILED", th);
+                    InjectLog.w(ctx, "[par " + (idx + 1) + "/" + total + "] LOAD FAILED: " + th);
+                } finally {
+                    latch.countDown();
+                }
+            }, "so-load-" + idx);
+            t.start();
+        }
+        try { latch.await(30, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (InterruptedException ignored) { }
+        dumpMapsCheck(ctx, valid);
+        return ok.get();
+    }
+
+    /**
+     * 单个库的加载，统一走 native 桥 SoNative（android_dlopen_ext + RTLD_GLOBAL）：
+     *   普通模式 —— 直接以 /data/user/0/.../libso/libxxx.so 路径 dlopen，
+     *              linker 会为它建立独立的 soinfo，/proc/maps 里是带自己文件名的记录；
+     *   隐藏模式 —— 复制到 cache/sohide/ 再 load，load 完删掉文件，
+     *              maps 里只剩 ".../cache/sohide/libxxx.so (deleted)"。
+     * native 桥不可用时才退回 System.load（老路径）。
+     */
+    private static void loadOne(Context ctx, File so) throws Throwable {
+        boolean hide = false;
         try {
-            System.load(so.getAbsolutePath());
-            App.log("SoBootstrap: System.load OK -> " + so.getAbsolutePath());
-            InjectLog.w(ctx, "guest pid=" + Process.myPid() + " LOAD OK");
+            hide = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("so_hide_maps", false);
+        } catch (Throwable ignored) { }
+        if (!hide) {
+            loadNativeOrFallback(ctx, so.getAbsolutePath(), so.getName());
+            return;
+        }
+        File dir = new File(ctx.getCacheDir(), "sohide");
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            App.log("SoBootstrap: hide 模式建目录失败，退回普通加载 " + dir);
+            loadNativeOrFallback(ctx, so.getAbsolutePath(), so.getName());
+            return;
+        }
+        File copy = new File(dir, so.getName());
+        java.io.FileInputStream in = new java.io.FileInputStream(so);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(copy, false);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { out.close(); } catch (Throwable ignored) { }
+            try { in.close(); } catch (Throwable ignored) { }
+        }
+        try { copy.setReadable(true, false); } catch (Throwable ignored) { }
+        App.log("SoBootstrap: hide 模式加载 " + copy.getAbsolutePath());
+        try {
+            loadNativeOrFallback(ctx, copy.getAbsolutePath(), copy.getName());
+        } finally {
+            boolean del = copy.delete();
+            App.log("SoBootstrap: hide 模式删文件 " + copy.getName() + " -> " + del);
+        }
+    }
+
+    /** native 桥（android_dlopen_ext + RTLD_GLOBAL）优先，失败或不可用时退回 System.load */
+    private static void loadNativeOrFallback(Context ctx, String path, String name) throws Throwable {
+        boolean bridge = SoNative.ensureLoaded(ctx);
+        String mode = "manual";
+        try {
+            mode = ctx.getSharedPreferences("launcher_prefs", android.content.Context.MODE_PRIVATE)
+                    .getString("so_load_mode", "manual");
+        } catch (Throwable ignored) { }
+        if (bridge) {
+            // 带 JNI_OnLoad 的库必须由 System.load 加载（要传 JavaVM），否则 mod 初始化会失败
+            try {
+                if (SoNative.hasJniOnLoad(path) == 1) {
+                    System.load(path);
+                    App.log("SoNative: " + name + " 有 JNI_OnLoad -> 走 System.load");
+                    InjectLog.w(ctx, "SoNative " + name + " JNI_OnLoad -> System.load");
+                    return;
+                }
+            } catch (Throwable t) {
+                App.log("SoNative: hasJniOnLoad 探测失败，按无 JNI_OnLoad 处理", t);
+            }
+        }
+        if (bridge && "manual".equals(mode)) {
+            // 手写 ELF 映射：自己 mmap 自己的段，得到独立的 maps 块，不碰 linker
+            try {
+                int m = SoNative.manualOpen(path);
+                if (m == 0) {
+                    App.log("SoNative: loaded " + name + " via MANUAL-ELF-MAP (独立映射)");
+                    InjectLog.w(ctx, "SoNative " + name + " manual-map ok");
+                    return;
+                }
+                App.log("SoNative: manual-map " + name + " ret=" + m + "，退回 linker 加载");
+                InjectLog.w(ctx, "SoNative " + name + " manual-map ret=" + m + " -> linker");
+            } catch (Throwable t) {
+                App.log("SoNative: manual-map 不可用（" + t + "），退回 linker 加载");
+            }
+        }
+        if (bridge) {
+            int r = SoNative.open(path, 1);
+            if (r == 0) {
+                int loaded = SoNative.check(path);
+                App.log("SoNative: loaded " + name + " via android_dlopen_ext(RTLD_GLOBAL)"
+                        + " registered=" + loaded);
+                InjectLog.w(ctx, "SoNative " + name + " dlopen_ext ok registered=" + loaded);
+                return;
+            }
+            App.log("SoNative: open failed " + name + " ret=" + r + "，退回 System.load");
+            InjectLog.w(ctx, "SoNative " + name + " open failed ret=" + r + " -> System.load");
+        } else {
+            App.log("SoNative: bridge 不可用，退回 System.load " + name);
+        }
+        System.load(path);
+    }
+
+    /** 载入后自检：maps + linker soinfo 两边都打出来，方便核对该库到底以什么名字存在 */
+    private static void dumpMapsCheck(Context ctx, java.util.List<File> libs) {
+        if (libs == null || libs.isEmpty()) return;
+        App.log("SoBootstrap: 自检 pid=" + Process.myPid() + "（GG 请连这个 pid 的进程）");
+        // 1) linker 视角（dl_iterate_phdr）：这是内存工具/GG 真正读的那份列表
+        try {
+            if (SoNative.ensureLoaded(ctx)) {
+                String all = SoNative.list();
+                if (all != null) {
+                    for (String line : all.split("\n")) {
+                        if (line == null || line.isEmpty()) continue;
+                        for (File so : libs) {
+                            if (line.contains(so.getName())) {
+                                App.log("SoBootstrap: LINKER " + line.trim());
+                                InjectLog.w(ctx, "LINKER " + line.trim());
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) { App.log("SoBootstrap: LINKER 自检失败", t); }
+        // 2) /proc/maps 视角
+        java.io.BufferedReader r = null;
+        try {
+            r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+            String line;
+            int hits = 0;
+            while ((line = r.readLine()) != null) {
+                for (File so : libs) {
+                    String name = so.getName();
+                    if (name != null && !name.isEmpty() && line.contains(name)) {
+                        App.log("SoBootstrap: MAPS " + name + " -> " + line.trim());
+                        InjectLog.w(ctx, "MAPS " + name + " -> " + line.trim());
+                        hits++;
+                        break;
+                    }
+                }
+            }
+            App.log("SoBootstrap: MAPS 自检命中 " + hits + " 行");
+            checkIndependent(ctx, libs);
+            dumpModulesTable(ctx);
+            // 3) 每个库单独统计：几条映射 + inode，判断它是不是独立模块
+            if (SoNative.ready) {
+                for (File so : libs) {
+                    try {
+                        String mine = SoNative.mapsOf(so.getAbsolutePath());
+                        int n = 0;
+                        String inode = "?";
+                        if (mine != null) {
+                            for (String l : mine.split("\n")) {
+                                if (l == null || l.trim().isEmpty()) continue;
+                                n++;
+                                String[] f = l.trim().split("\\s+");
+                                if (f.length >= 5) inode = f[4];
+                            }
+                        }
+                        App.log("SoBootstrap: SELF " + so.getName() + " segs=" + n + " inode=" + inode);
+                        InjectLog.w(ctx, "SELF " + so.getName() + " segs=" + n + " inode=" + inode);
+                    } catch (Throwable t) {
+                        App.log("SoBootstrap: SELF 自检失败 " + so.getName(), t);
+                    }
+                }
+            }
         } catch (Throwable t) {
-            App.log("SoBootstrap: System.load FAILED -> " + so.getAbsolutePath(), t);
-            InjectLog.w(ctx, "guest pid=" + Process.myPid() + " LOAD FAILED: " + t);
+            App.log("SoBootstrap: MAPS 自检失败", t);
+        } finally {
+            if (r != null) try { r.close(); } catch (Throwable ignored) { }
         }
     }
 
-    private static File[] flagCandidates(Context ctx) {
-        return new File[]{
-                new File("/data/user/0/" + HOST_PKG + "/cache/auto_inject.so"),
-                new File("/data/user/0/" + HOST_PKG + "/files/auto_inject.so"),
-                new File("/data/data/" + HOST_PKG + "/cache/auto_inject.so"),
-                new File("/data/data/" + HOST_PKG + "/files/auto_inject.so"),
-                new File(ctx.getCacheDir(), "auto_inject.so"),
-                new File(ctx.getFilesDir(), "auto_inject.so")
-        };
+    /**
+     * 独立性自检：把每个库自己的地址区间打出来，并算出与游戏主库（libminecraftpe.so 这类大库）的间距。
+     * 间距为正 = 完全分开的独立模块；为负 = 真的被塞进了别人区间（那才是 bug）。
+     */
+    /**
+     * 把进程里所有"文件支持的 .so"按模块聚合成一张表，清楚列出每个模块的名字、
+     * 地址区间、大小、inode —— 直接放 cache/log/modules.txt，跟着日志一起导出。
+     * 用来对照游戏内工具（GG 等）显示的列表：谁是谁、谁在里面、谁是独立的一段，一目了然。
+     */
+    private static void dumpModulesTable(Context ctx) {
+        java.io.BufferedReader r = null;
+        java.io.PrintWriter out = null;
+        try {
+            // path -> [start, end, inode, segCount]
+            java.util.LinkedHashMap<String, long[]> mods = new java.util.LinkedHashMap<>();
+            r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                // 形如：6ee402f000-6ee442f000 r-xp 00000000 fe:38 1232497   /path/libxxx.so
+                int sp = line.indexOf(' ');
+                if (sp <= 0) continue;
+                int dash = line.indexOf('-', 0);
+                if (dash <= 0 || dash > sp) continue;
+                String tail = line.substring(sp + 1).trim();
+                String[] parts = tail.split("\\s+");
+                if (parts.length < 5) continue;
+                String path = parts[parts.length - 1];
+                if (!path.startsWith("/") || !path.endsWith(".so")) continue;
+                if (path.contains(" (deleted)")) continue;
+                long start = Long.parseLong(line.substring(0, dash), 16);
+                long end = Long.parseLong(line.substring(dash + 1, sp), 16);
+                long inode = 0;
+                try { inode = Long.parseLong(parts[4]); } catch (Throwable ignored) { }
+                long[] v = mods.get(path);
+                if (v == null) mods.put(path, new long[]{start, end, inode, 1});
+                else { v[0] = Math.min(v[0], start); v[1] = Math.max(v[1], end); v[3]++; }
+            }
+            java.util.List<java.util.Map.Entry<String, long[]>> list =
+                    new java.util.ArrayList<>(mods.entrySet());
+            java.util.Collections.sort(list, (a, b) -> Long.compare(a.getValue()[0], b.getValue()[0]));
+
+            java.io.File f = new java.io.File(LogStore.dir(ctx), "modules.txt");
+            out = new java.io.PrintWriter(new java.io.OutputStreamWriter(
+                    new java.io.FileOutputStream(f, false), "UTF-8"), false);
+            out.println("# 该进程（pid=" + Process.myPid() + "）里所有文件支持的 .so 模块，按起始地址排序");
+            out.println("# 列：起点-终点 大小(MB) inode segs 路径");
+            for (java.util.Map.Entry<String, long[]> e : list) {
+                long[] v = e.getValue();
+                String mb = String.format(java.util.Locale.US, "%.1f", (v[1] - v[0]) / 1048576.0);
+                out.println("0x" + Long.toHexString(v[0]) + "-0x" + Long.toHexString(v[1])
+                        + "  " + mb + "MB  inode=" + v[2] + "  segs=" + v[3] + "  " + e.getKey());
+            }
+            out.flush();
+            InjectLog.w(ctx, "MODS 模块表已写入 cache/log/modules.txt，共 " + list.size() + " 个模块");
+        } catch (Throwable t) {
+            App.log("SoBootstrap: MODS 模块表失败", t);
+        } finally {
+            if (out != null) try { out.close(); } catch (Throwable ignored) { }
+            if (r != null) try { r.close(); } catch (Throwable ignored) { }
+        }
     }
 
-    private static File[] soCandidates(Context ctx) {
-        return new File[]{
-                new File("/data/user/0/" + HOST_PKG + "/cache/temp.so"),
-                new File("/data/user/0/" + HOST_PKG + "/files/temp.so"),
-                new File("/data/data/" + HOST_PKG + "/cache/temp.so"),
-                new File("/data/data/" + HOST_PKG + "/files/temp.so"),
-                new File(ctx.getCacheDir(), "temp.so"),
-                new File(ctx.getFilesDir(), "temp.so")
-        };
+    private static void checkIndependent(Context ctx, java.util.List<File> libs) {
+        if (libs == null || libs.isEmpty()) return;
+        long gameStart = Long.MAX_VALUE, gameEnd = 0;
+        String gameName = null;
+        java.util.HashMap<String, long[]> mine = new java.util.HashMap<>();
+        java.io.BufferedReader r = null;
+        try {
+            r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+            String line;
+            while ((line = r.readLine()) != null) {
+                String[] f = line.trim().split("\\s+");
+                if (f.length < 6) continue;
+                long s, e;
+                try {
+                    String[] se = f[0].split("-");
+                    s = Long.parseLong(se[0], 16);
+                    e = Long.parseLong(se[1], 16);
+                } catch (Throwable ignored) { continue; }
+                String path = f[5];
+                if (path.endsWith(".so")) {
+                    // 进程里最大的、且不是我们自己的库 = 游戏主库
+                    if (path.contains("/files/libso/") || path.contains("/libsoloader.so")) {
+                        String nm = path.substring(path.lastIndexOf('/') + 1);
+                        long[] v = mine.get(nm);
+                        if (v == null) mine.put(nm, new long[]{s, e});
+                        else { v[0] = Math.min(v[0], s); v[1] = Math.max(v[1], e); }
+                    } else if (path.contains("/lib/arm64/") || path.contains("/lib/arm/")) {
+                        if (e - s > 50L * 1024 * 1024) {   // 只认 50MB 以上的大库
+                            if (s < gameStart) gameStart = s;
+                            if (e > gameEnd) gameEnd = e;
+                            gameName = path.substring(path.lastIndexOf('/') + 1);
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            App.log("SoBootstrap: 独立性自检读 maps 失败", t);
+        } finally {
+            if (r != null) try { r.close(); } catch (Throwable ignored) { }
+        }
+        if (gameName == null) {
+            App.log("SoBootstrap: INDP 未找到 50MB 以上的自带大库，跳过间距检查");
+            return;
+        }
+        App.log("SoBootstrap: INDP 参照大库 " + gameName + " 0x" + Long.toHexString(gameStart)
+                + "-0x" + Long.toHexString(gameEnd));
+        for (java.util.Map.Entry<String, long[]> en : mine.entrySet()) {
+            long[] v = en.getValue();
+            long gap;
+            String verdict;
+            if (v[1] < gameStart) {
+                gap = gameStart - v[1];
+                verdict = "独立(在大库下方)";
+            } else if (v[0] > gameEnd) {
+                gap = v[0] - gameEnd;
+                verdict = "独立(在大库上方)";
+            } else {
+                gap = 0;
+                verdict = "!!! 与大库区间重叠";
+            }
+            String msg = "INDP " + en.getKey() + " 0x" + Long.toHexString(v[0]) + "-0x"
+                    + Long.toHexString(v[1]) + " 间距=" + (gap / 1024 / 1024) + "MB " + verdict;
+            App.log("SoBootstrap: " + msg);
+            InjectLog.w(ctx, msg);
+        }
     }
 
-    private static File firstExisting(File[] cands) {
-        for (File f : cands) {
+    /**
+     * 加载完把当前进程完整 /proc/self/maps 存一份快照到 files/maps-&lt;包名&gt;.txt。
+     * 目的：进程退出后再导出日志也能带上 maps（导出时活进程没了就回退用这份）。
+     */
+    private static void saveMapsSnapshot(Context ctx) {
+        try {
+            String pkg = "guest";
             try {
-                if (f != null && f.isFile()) return f;
+                pkg = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
+                        .getString("saved_package", "guest");
             } catch (Throwable ignored) { }
-        }
-        return null;
-    }
-
-    private static File newestReadable(File[] cands) {
-        File best = null;
-        for (File f : cands) {
+            if (pkg == null || pkg.trim().isEmpty()) pkg = "guest";
+            File out = new File(ctx.getFilesDir(), "maps-" + pkg + ".txt");
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader("/proc/self/maps"));
+            java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.OutputStreamWriter(
+                    new java.io.FileOutputStream(out, false), "UTF-8"));
             try {
-                if (f == null || !f.isFile() || !f.canRead() || f.length() <= 0) continue;
-                if (best == null || f.lastModified() > best.lastModified()) best = f;
-            } catch (Throwable ignored) { }
+                w.write("# pid=" + Process.myPid() + " pkg=" + pkg + " (SoBootstrap 加载后快照)\n");
+                String line;
+                while ((line = r.readLine()) != null) w.write(line + "\n");
+            } finally {
+                try { w.close(); } catch (Throwable ignored) { }
+                try { r.close(); } catch (Throwable ignored) { }
+            }
+            App.log("SoBootstrap: maps 快照已保存 " + out.getName() + " " + out.length() + "B");
+        } catch (Throwable t) {
+            App.log("SoBootstrap: 保存 maps 快照失败", t);
         }
-        return best;
     }
 
-    private static int elfMachine(File so) {
-        FileInputStream in = null;
+    private static int elfMachine(File so) {        FileInputStream in = null;
         try {
             byte[] h = new byte[20];
             in = new FileInputStream(so);

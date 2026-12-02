@@ -176,7 +176,10 @@ public class ShadowJobWorkService extends Service {
                 synchronized (mJobSessions) {
                     mirror.android.app.job.JobParameters.jobId.set(jobParams, key.clientJobId);
                     session = new JobSession(jobId, callback, jobParams, key.packageName);
-                    mirror.android.app.job.JobParameters.callback.set(jobParams, session.asBinder());
+                    // 用 SafeBinder 包一层：系统回调我们的 IJobCallback 时，如果遇到高版本新增的
+                    // 抽象方法（如 handleAbandonedJob），AbstractMethodError 被吞掉而不是杀进程
+                    mirror.android.app.job.JobParameters.callback.set(jobParams,
+                            new SafeBinder(session.asBinder()));
                     mJobSessions.put(jobId, session);
                     Intent service = new Intent();
                     service.setComponent(new ComponentName(key.packageName, config.serviceName));

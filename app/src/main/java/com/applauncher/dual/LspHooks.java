@@ -50,6 +50,30 @@ public class LspHooks {
     /** 启动目标 App 之前调用（后台线程），任何异常都不允许影响启动 */
     public static void prepare(Context c, String targetPkg) {
         try {
+            // 自动修复档案：这一级要求「不加载 LSP 模块」时，直接清掉清单，guest 里就不会挂 npatch
+            if (AutoHeal.nowNoModules(c)) {
+                try {
+                    java.io.File f = new java.io.File(new java.io.File(c.getFilesDir(), "npatch"),
+                            "modules.txt");
+                    if (f.exists()) App.log("LSP prepare: AutoHeal 禁用模块, modules.txt deleted=" + f.delete());
+                } catch (Throwable ignored) { }
+                App.log("LSP prepare: AutoHeal -> 不加载任何 LSP 模块 (target=" + targetPkg + ")");
+                InjectLog.w(c, "LSP prepare: 自动修复级别=" + AutoHeal.describe(AutoHeal.level(c, targetPkg))
+                        + " -> 本次不注入模块");
+                return;
+            }
+            boolean enabled = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getBoolean("lsp_enabled", true);
+            if (!enabled) {
+                // 主界面「加载XP」开关关掉：清掉清单，guest 里就不会加载任何模块
+                try {
+                    java.io.File f = new java.io.File(new java.io.File(c.getFilesDir(), "npatch"),
+                            "modules.txt");
+                    if (f.exists()) App.log("LSP prepare: lsp_enabled=false, modules.txt deleted=" + f.delete());
+                } catch (Throwable ignored) { }
+                App.log("LSP prepare: lsp_enabled=false -> skip");
+                return;
+            }
             Set<String> sel = selected(c);
             App.log("LSP prepare: target=" + targetPkg + ", selected=" + sel.size() + " " + sel);
             if (sel.isEmpty()) {

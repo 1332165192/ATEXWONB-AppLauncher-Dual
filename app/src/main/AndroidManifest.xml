@@ -4,6 +4,9 @@
     package="com.carlos">
     <!-- 应用列表直接扫描安装目录获得，不再申请「获取应用列表」权限 -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- 捐赠者名单：启动时从国内镜像拉 donors.json -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- QUERY_ALL_PACKAGES plus LAUNCHER intent: two independent visibility channels -->
     <queries>
         <package android:name="com.mojang.minecraftpe" />
@@ -94,6 +97,18 @@
             android:exported="false"
             android:theme="@style/AppTheme" />
 
+        <!-- 设置页：数据目录 / 延迟 / 风险提示 / 关于 -->
+        <activity
+            android:name="com.applauncher.dual.SettingsActivity"
+            android:exported="false"
+            android:theme="@style/AppTheme" />
+
+        <!-- 动态库管理页：多库（最多20）增删排序 + 底部导航进 LSP -->
+        <activity
+            android:name="com.applauncher.dual.SoManagerActivity"
+            android:exported="false"
+            android:theme="@style/AppTheme" />
+
         <!-- 自带 SO 文件浏览页：显示所有文件，选择时校验 .so 后缀 -->
         <activity
             android:name="com.applauncher.dual.SoPickerActivity"
@@ -109,6 +124,12 @@
         <!-- 单个模块详情：激活状态 / 分身内打开模块界面 / 直接改配置 -->
         <activity
             android:name="com.applauncher.dual.LspModuleDetailActivity"
+            android:exported="false"
+            android:theme="@style/AppTheme" />
+
+        <!-- 虚拟定位：高德 2D 地图选点 + 手填经纬度 -->
+        <activity
+            android:name="com.applauncher.dual.VirtualLocationActivity"
             android:exported="false"
             android:theme="@style/AppTheme" />
 
