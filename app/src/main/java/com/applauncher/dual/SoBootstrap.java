@@ -206,12 +206,12 @@ public final class SoBootstrap {
 
     private static void deferredLoad(Context ctx) {
         int delay = 3000;   // 用户要求：进程起来后等 3 秒再按顺序加载
-        String mode = "seq";   // seq=顺序(失败也继续) / chain=等上一个成功 / par=并发同时加载
+        String mode = "par";   // seq=顺序(失败也继续) / chain=等上一个成功 / par=并发同时加载(默认)
         try {
             SharedPreferences p = ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE);
             delay = p.getInt("inject_delay_ms", 3000);
-            mode = p.getString("so_load_mode", "seq");
-            if (mode == null) mode = "seq";
+            mode = p.getString("so_load_mode", "par");
+            if (mode == null) mode = "par";
             // 主界面的「加载库」开关优先：关掉就什么都不加载
             if (!p.getBoolean("inject_enabled", true)) {
                 App.log("SoBootstrap: inject_enabled=false -> skip all libs");
@@ -396,10 +396,10 @@ public final class SoBootstrap {
     /** native 桥（android_dlopen_ext + RTLD_GLOBAL）优先，失败或不可用时退回 System.load */
     private static void loadNativeOrFallback(Context ctx, String path, String name) throws Throwable {
         boolean bridge = SoNative.ensureLoaded(ctx);
-        String mode = "manual";
+        String mode = "par";
         try {
             mode = ctx.getSharedPreferences("launcher_prefs", android.content.Context.MODE_PRIVATE)
-                    .getString("so_load_mode", "manual");
+                    .getString("so_load_mode", "par");
         } catch (Throwable ignored) { }
         if (bridge) {
             // 带 JNI_OnLoad 的库必须由 System.load 加载（要传 JavaVM），否则 mod 初始化会失败

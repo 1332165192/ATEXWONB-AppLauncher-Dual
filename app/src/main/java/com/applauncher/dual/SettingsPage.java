@@ -34,7 +34,7 @@ public class SettingsPage {
     private final View root;
     private final SharedPreferences prefs;
     private TextView indData, indMedia, tvDirCustom, tvDelay, tvStealth, tvLogPath, tvLoadMode,
-            tvVlocSum, tvLogSize, tvAutofix, tvDonorsState;
+            tvVlocSum, tvLogSize, tvDonorsState;
     private LinearLayout donorsList;
     private boolean inited;
 
@@ -84,8 +84,6 @@ public class SettingsPage {
             }
         });
         root.findViewById(R.id.row_clear_log).setOnClickListener(v -> askClearLog());
-        tvAutofix = root.findViewById(R.id.tv_autofix_sum);
-        root.findViewById(R.id.row_autofix).setOnClickListener(v -> showAutoFix());
 
         refresh();
     }
@@ -106,7 +104,7 @@ public class SettingsPage {
         }
         int delay = prefs.getInt("inject_delay_ms", 3000);
         tvDelay.setText(String.format(Locale.US, "%.1fs", delay / 1000f));
-        String mode = prefs.getString("so_load_mode", "seq");
+        String mode = prefs.getString("so_load_mode", "par");
         tvLoadMode.setText("seq".equals(mode) ? "顺序" : ("chain".equals(mode) ? "成功后再下一个" : "同时加载"));
         boolean warn = prefs.getBoolean("tencent_warn", true);
         tvStealth.setText(warn ? "开" : "关");
@@ -121,40 +119,6 @@ public class SettingsPage {
             tvVlocSum.setText((von ? "总开关开" : "总开关关") + " · " + coords + (lat == 0 && lng == 0 ? "" : "（点我修改）"));
         }
         if (tvLogSize != null) tvLogSize.setText("当前 " + human(logFilesTotal()));
-        if (tvAutofix != null) {
-            java.util.List<AutoHeal.Profile> ps = AutoHeal.all(act);
-            int fixed = 0;
-            for (AutoHeal.Profile pr : ps) if (pr.level != AutoHeal.LVL_FULL) fixed++;
-            tvAutofix.setText(ps.isEmpty()
-                    ? "暂无记录 · 崩溃后自动降级注入并重启"
-                    : ("已记录 " + ps.size() + " 个应用，其中 " + fixed + " 个已降级 · 点我查看/恢复"));
-        }
-    }
-
-    /** 自动修复档案：列出每个包名被降到哪一级、什么特征，支持一键恢复完整注入 */
-    private void showAutoFix() {
-        java.util.List<AutoHeal.Profile> ps = AutoHeal.all(act);
-        StringBuilder sb = new StringBuilder();
-        if (ps.isEmpty()) {
-            sb.append("还没有记录。\n\n"
-                    + "机制：启动成功后盯 30 秒，一旦发现 guest 进程崩了（含 :子进程），"
-                    + "按崩溃特征自动把该应用的注入降一档（先摘 LSP 模块 / 再摘 native 库 / 最后纯净启动），"
-                    + "然后自动重启，直到能起来为止；结果按包名记住，下次直接按这个级别启动。");
-        } else {
-            for (AutoHeal.Profile pr : ps) sb.append("· ").append(pr.toString()).append("\n\n");
-            sb.append("说明：级别越低注入越少（完整注入 L0 ←→ 纯净 L3）。"
-                    + "想重新试完整注入就点下面的「全部恢复」。");
-        }
-        new AlertDialog.Builder(act)
-                .setTitle("自动修复记录")
-                .setMessage(sb.toString().trim())
-                .setPositiveButton("全部恢复完整注入", (d, w) -> {
-                    AutoHeal.resetAll(act);
-                    LauncherActivity.toastOn(act, "已恢复：下次启动按完整注入");
-                    refresh();
-                })
-                .setNegativeButton("关闭", null)
-                .show();
     }
 
     private static String human(long b) {
@@ -254,7 +218,7 @@ public class SettingsPage {
     private void askLoadMode() {
         String[] labels = {"顺序加载（失败也继续）", "等上一个加载成功再下一个", "同时加载（多线程并发）"};
         String[] keys = {"seq", "chain", "par"};
-        String cur = prefs.getString("so_load_mode", "seq");
+        String cur = prefs.getString("so_load_mode", "par");
         int checked = 0;
         for (int i = 0; i < keys.length; i++) if (keys[i].equals(cur)) checked = i;
         new AlertDialog.Builder(act)
@@ -513,7 +477,7 @@ public class SettingsPage {
             if (tvDonorsState != null) tvDonorsState.setText("正在获取名单…");
         } else {
             if (tvDonorsState != null) {
-                tvDonorsState.setText("共 " + list.size() + " 位 · 每次打开 App 自动更新");
+                tvDonorsState.setText("共 " + list.size() + " 位，感谢他们的支持");
             }
             for (Donors.Donor d : list) donorsList.addView(buildDonorRow(d));
         }

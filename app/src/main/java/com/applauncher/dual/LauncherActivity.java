@@ -4,6 +4,7 @@ import com.carlos.R;
 import com.carlos.common.App;
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -167,6 +168,20 @@ public class LauncherActivity extends Activity {
         if (rowInject != null) rowInject.setOnClickListener(v -> setInjectEnabled(!injectEnabled()));
         if (rowLspSwitch != null) rowLspSwitch.setOnClickListener(v -> {
             boolean on = !lspEnabled();
+            if (!on && !"xdl".equals(prefs.getString("so_engine", "lsp"))) {
+                // 动态库方案还是「LSP 模块加载」时，关掉总开关等于让库全都不加载，必须先确认
+                new AlertDialog.Builder(this)
+                        .setTitle("关闭加载 LSP 模块？")
+                        .setMessage("当前动态库加载方式为「LSP 模块加载」。\n关闭后动态库将无法正常加载，\n可前往「动态库 → 外挂方案」改用 dlopen/xDL 方式加载。")
+                        .setPositiveButton("仍然关闭", (d, w) -> {
+                            prefs.edit().putBoolean("lsp_enabled", false).apply();
+                            App.log("launcher: lsp_enabled=false (confirmed)");
+                            updateLspSwitchUI();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+                return;
+            }
             prefs.edit().putBoolean("lsp_enabled", on).apply();
             App.log("launcher: lsp_enabled=" + on);
             updateLspSwitchUI();
@@ -872,19 +887,14 @@ public class LauncherActivity extends Activity {
             }
         } catch (Throwable ignored) { }
         if (libCount > 0) {
-            tvSo.setText("SO: 启用 " + enabledCount + " / 共 " + libCount + " 个"
-                    + (primary != null ? " · 首个 " + primary : ""));
+            tvSo.setText("已启用 " + enabledCount + " 个动态库");
         } else {
-            tvSo.setText("SO: " + (soName != null ? soName : "未选择"));
+            tvSo.setText(soName != null ? soName : "未选择动态库");
         }
-        try {
-            String info = "延迟 " + injectDelayMs() + "ms · 注入 " + (injectEnabled() ? "开" : "关")
-                    + " · XP " + (lspEnabled() ? "开" : "关") + "（已选 " + LspHooks.selectedCount(this) + "）";
-            File tmp = findSoFile();
-            info += "\n" + (tmp.exists() ? "temp.so " + (tmp.length() / 1024) + "KB" : "temp.so 无")
-                    + " · 单分身 user0";
-            tvInfo.setText(info);
-        } catch (Throwable t) { tvInfo.setText(""); }
+        if (tvInfo != null) {
+            // 发布版：不再显示 temp.so / 延迟等内部细节
+            tvInfo.setVisibility(View.GONE);
+        }
         updateLspSwitchUI();
         updateInjectUI();
     }
@@ -1090,66 +1100,8 @@ public class LauncherActivity extends Activity {
         return s;
     }
 
-    private void startAutoHealWatch(final String pkg, final int gen) {
-        new Thread(() -> {
-            sleepQuiet(400);          // 等 guest 的各个子进程都 fork 出来
-            final java.util.Set<Integer> snap = guestPids();
-            final long since = System.currentTimeMillis();
-            App.log("AutoHeal: watch begin pkg=" + pkg + " pids=" + snap
-                    + " level=" + AutoHeal.level(this, pkg));
-            boolean allGone = false;
-            for (int i = 0; i < 60; i++) {           // 30 秒 × 500ms
-                if (launchGen != gen) { App.log("AutoHeal: watch aborted (gen changed)"); return; }
-                sleepQuiet(500);
-                AutoHeal.Crash cr = AutoHeal.scanCrash(this, pkg, since, snap);
-                if (cr != null) { doAutoRepair(pkg, cr); return; }
-                java.util.Set<Integer> now = guestPids();
-                if (!snap.isEmpty() && now.isEmpty()) { allGone = true; break; }
-            }
-            if (allGone) {
-                AutoHeal.Crash cr = AutoHeal.scanCrash(this, pkg, since, snap);
-                if (cr == null) cr = AutoHeal.scanLinkError(this, pkg, since);
-                if (cr == null) cr = new AutoHeal.Crash(AutoHeal.SIG_NATIVE_OTHER,
-                        "guest 进程全部消失，日志里没有崩溃栈", 0);
-                doAutoRepair(pkg, cr);
-                return;
-            }
-            int lv = AutoHeal.level(this, pkg);
-            AutoHeal.recordOk(this, pkg);
-            App.log("AutoHeal: watch ok pkg=" + pkg + " level=" + lv + "（30 秒无崩溃）");
-        }, "autofix-watch").start();
-    }
-
-    /** 识别到崩溃：按特征把注入级别降一档，杀掉 guest 再自动重启一次 */
-    private void doAutoRepair(final String pkg, final AutoHeal.Crash cr) {
-        final int cur = AutoHeal.level(this, pkg);
-        final int nl = AutoHeal.nextLevel(cur, cr.sig);
-        App.log("AutoHeal: crash pkg=" + pkg + " sig=" + cr.sig + " detail=" + cr.detail
-                + " level " + cur + " -> " + nl + " healDepth=" + healDepth);
-        if (nl < 0) {
-            InjectLog.w(this, "AutoHeal: " + pkg + " 已降到纯净启动仍然崩溃（" + cr.sig + "），停手");
-            runOnUiThread(() -> {
-                toastOnce("已降到纯净启动仍然崩：" + cr.sig + "（多半是分身框架与该 App 不兼容）");
-                setLaunchStatus("启动后崩溃",
-                        "特征：" + cr.detail + "\n自动修复已到底（纯净启动），不再重启", true);
-            });
-            return;
-        }
-        if (healDepth >= MAX_HEAL_DEPTH) {
-            App.log("AutoHeal: 修复链到上限，停止自动重启（档案已保存，下次按新级别启动）");
-            return;
-        }
-        healDepth++;
-        AutoHeal.recordFix(this, pkg, nl, cr.sig, cr.detail);
-        runOnUiThread(() -> toastOnce("检测到崩溃，已自动修复：改成「" + AutoHeal.describe(nl) + "」并重启"));
-        new Thread(() -> {
-            try { VActivityManager.get().killAppByPkg(pkg, 0); }
-            catch (Throwable t) { App.log("AutoHeal: kill guest failed", t); }
-            waitGuestGone(4000);
-            sleepQuiet(1000);
-            runOnUiThread(() -> { if (!isFinishing() && !isDestroyed()) launchDual(true); });
-        }, "autofix-relaunch").start();
-    }
+    /** 发布版已移除崩溃自愈，这里不再做任何监视/重启 */
+    private void startAutoHealWatch(final String pkg, final int gen) { }
 
     private boolean watchGuestStable(int pid, long windowMs, int gen) {
         long t0 = android.os.SystemClock.uptimeMillis();
@@ -1509,28 +1461,8 @@ public class LauncherActivity extends Activity {
                 App.log("already installed in VA as dynamic (no copy), single clone kept");
             }
 
-            // 自动修复档案：按该包名的历史崩溃记录决定这一轮注入多少
-            AutoHeal.beginLaunch(this, pkg);
-            int healLevel = AutoHeal.level(this, pkg);
-            InjectLog.w(this, "AutoHeal: pkg=" + pkg + " level=" + healLevel
-                    + " (" + AutoHeal.describe(healLevel) + ")");
-            if (AutoHeal.allowModules(this, pkg)) {
-                // 把勾选的 LSP 模块灌进 VA 并打开开关（失败不影响启动）
-                // 只要用户勾了模块，就强制把总开关打开，避免「勾了但总开关关着 → 直接 skip」
-                try {
-                    if (LspHooks.selectedCount(this) > 0 && !prefs.getBoolean("lsp_enabled", false)) {
-                        prefs.edit().putBoolean("lsp_enabled", true).apply();
-                        App.log("launchOnce: 已勾选 LSP 模块，自动打开 LSP 总开关");
-                        InjectLog.w(this, "auto-enable lsp_enabled (modules selected)");
-                    }
-                } catch (Throwable ignored) { }
-            }
+            // LSP 总开关关闭时不再自动打开，尊重用户在启动页的选择
             LspHooks.prepare(this, pkg);
-            if (!AutoHeal.allowSo(this, pkg)) {
-                // 这一级不加载任何 native 库（抖音等自带 inline hook 的应用需要）
-                skipInjectThisLaunch = true;
-                InjectLog.w(this, "AutoHeal: 本轮不加载 native 库");
-            }
 
             // 注入延迟自适应：库在 MC 初始化早期 hook 容易把它弄崩，
             // 首次用 max(3s, 上次成功的延迟)，重试时每次再 +1.5s（最多 12s）。

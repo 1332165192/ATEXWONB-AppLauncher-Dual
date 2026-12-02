@@ -396,37 +396,7 @@
                     android:ellipsize="middle" />
             </LinearLayout>
 
-            <View
-                android:layout_width="match_parent"
-                android:layout_height="1dp"
-                android:background="#FF26292E" />
-
-            <LinearLayout
-                android:id="@+id/row_autofix"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:clickable="true"
-                android:focusable="true"
-                android:background="?android:attr/selectableItemBackground"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="自动修复（崩溃自愈）"
-                    android:textColor="#FFEDEFF2"
-                    android:textSize="15sp" />
-
-                <TextView
-                    android:id="@+id/tv_autofix_sum"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="注入导致崩溃时自动降级并重启"
-                    android:textColor="#FF7B828B"
-                    android:textSize="11sp"
-                    android:layout_marginTop="2dp" />
-            </LinearLayout>
+            
 
             <View
                 android:layout_width="match_parent"
@@ -489,7 +459,7 @@
                 android:id="@+id/tv_donors_state"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="每次打开 App 自动更新 · github.com/ATEXWONB/donors"
+                android:text="感谢以下捐赠者的支持"
                 android:textColor="#FF7B828B"
                 android:textSize="11sp"
                 android:layout_marginTop="2dp" />
