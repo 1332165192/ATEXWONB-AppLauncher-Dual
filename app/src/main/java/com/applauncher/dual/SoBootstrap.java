@@ -26,6 +26,13 @@ public final class SoBootstrap {
     private static final String HOST_PKG = "com.applauncher.dual";
     private static volatile boolean scheduled = false;
 
+    /** 本轮加载的明细（全量日志 + load-summary.txt 用） */
+    private static final java.util.List<String> SKIPPED = new java.util.ArrayList<>();
+    private static final java.util.List<String> LOADED = new java.util.ArrayList<>();
+    private static final java.util.List<String> FAILED = new java.util.ArrayList<>();
+    private static String summaryAsset = "";
+    private static String summaryAbi = "";
+
     /**
      * 不再由本启动器加载的库（“外挂/引擎自带”那一套）：
      * 这些是别的注入框架（AppHidden / VA 自带 / 旧 hook 库）自己塞进进程用的加载器与运行时，
@@ -116,11 +123,15 @@ public final class SoBootstrap {
             if (lspEngine && !lspOn) {
                 App.log("SoBootstrap: lsp_enabled=false -> 不加载动态库（内置模块未运行）");
                 InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: LSP 总开关关闭");
+                App.log("动态库加载结果：未加载——LSP 总开关关闭，本次没有加载任何库");
+                writeSummary(ctx, "未加载：LSP 总开关关闭");
                 return;
             }
             if (AutoHeal.nowNoSo(ctx)) {
                 App.log("SoBootstrap: AutoHeal -> 本次不加载动态库");
                 InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 自动修复级别要求不加载库");
+                App.log("动态库加载结果：未加载——自动修复模式下禁止加载");
+                writeSummary(ctx, "未加载：自动修复模式禁止加载");
                 return;
             }
             if (lspEngine && SoModule.isClaimed()) {
@@ -216,12 +227,18 @@ public final class SoBootstrap {
             if (!p.getBoolean("inject_enabled", true)) {
                 App.log("SoBootstrap: inject_enabled=false -> skip all libs");
                 InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: 加载库开关已关闭");
+                App.log("动态库加载结果：未加载——主界面「加载库」开关处于关闭");
+                writeSummary(ctx, "未加载：加载库开关关闭");
                 return;
             }
         } catch (Throwable ignored) { }
         try { Thread.sleep(Math.max(0, delay)); } catch (InterruptedException ignored) { }
         App.log("=== SoBootstrap.deferredLoad begin pid=" + Process.myPid() + " delay=" + delay
                 + " mode=" + mode + " ===");
+        // 全量日志：进程/设备环境一次打全，排查时不用再问设备
+        App.log("SoBootstrap: env pid=" + Process.myPid() + " is64=" + Process.is64Bit()
+                + " sdk=" + Build.VERSION.SDK_INT + " abi=" + Build.SUPPORTED_ABIS[0]
+                + " 加载方案=" + (isLspEngine(ctx) ? "LSP模块" : "外挂(dlopen/xDL)"));
 
         // 只管 files/libso 目录：内置库也在里面，没有任何清单/临时文件
         java.util.List<SoStore.Entry> entries;
@@ -234,15 +251,24 @@ public final class SoBootstrap {
                 + " 个（启用 " + enabledCount + "），等 " + delay + "ms，模式=" + mode);
         if (entries.isEmpty()) {
             InjectLog.w(ctx, "guest pid=" + Process.myPid() + " SKIP: libso 目录没有 .so");
+            App.log("SoBootstrap: 结果=未加载 原因=libso 目录里没有 .so（内置库可能导出失败）");
+            writeSummary(ctx, "未加载：libso 目录为空");
             return;
         }
         java.util.List<File> valid = collectEnabled(ctx, entries);
         int okCount = "par".equals(mode)
                 ? loadParallel(ctx, valid)
                 : loadSequential(ctx, valid, "chain".equals(mode));
-        App.log("SoBootstrap: 加载结束 ok=" + okCount + " 可加载=" + valid.size());
+        App.log("SoBootstrap: 加载结束 ok=" + okCount + " 可加载=" + valid.size()
+                + (FAILED.isEmpty() ? "" : " 失败=" + FAILED));
+        App.log("动态库加载结果：" + (FAILED.isEmpty()
+                ? "全部成功（" + okCount + " 个）"
+                : "部分失败——成功 " + okCount + " 个，失败 " + FAILED.size() + " 个，错误：" + FAILED)
+                + "；跳过 " + SKIPPED.size() + " 个"
+                + (SKIPPED.isEmpty() ? "" : "（原因：" + SKIPPED + "）"));
         InjectLog.w(ctx, "guest pid=" + Process.myPid() + " 结束 ok=" + okCount
                 + " 可加载=" + valid.size());
+        writeSummary(ctx, null);
         if (SoNative.ready) {
             SoNative.reportLastCrash(ctx);
             SoNative.watchCrash(ctx);
@@ -258,18 +284,21 @@ public final class SoBootstrap {
             if (!e.enabled) {
                 App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 已禁用，跳过 " + e.name);
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: disabled " + e.name);
+                SKIPPED.add(e.name + "（已禁用）");
                 continue;
             }
             if (isEngineLib(e.file) && isLspEngine(ctx)) {
                 // LSP 模块模式下不碰外挂/引擎自带的加载器；外挂方案模式下按原样加载
                 App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 外挂/引擎内置库，LSP 模式不加载 " + e.file);
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: engine-lib " + e.file);
+                SKIPPED.add(e.file + "（引擎内置库，LSP 模式不加载）");
                 continue;
             }
             File so = new File(e.absPath(ctx));
             if (!so.isFile() || so.length() <= 0) {
                 App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 文件不存在 " + e.file);
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: missing " + e.file);
+                SKIPPED.add(e.file + "（文件缺失或为空，路径=" + so.getAbsolutePath() + "）");
                 continue;
             }
             int machine = elfMachine(so);
@@ -277,7 +306,17 @@ public final class SoBootstrap {
                 App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] 架构不符 machine=0x"
                         + Integer.toHexString(machine) + " is64=" + Process.is64Bit());
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] SKIP: arch mismatch " + e.name);
+                SKIPPED.add(e.name + "（架构不符 ELF machine=0x" + Integer.toHexString(machine)
+                        + "，本进程 is64=" + Process.is64Bit() + "）");
                 continue;
+            }
+            if (e.isBuiltin()) {
+                // 内置库：把导出结果（路径/大小/md5）单独记一行，方便确认到底导出的是哪一架构那份
+                App.log("SoBootstrap: 内置库已就绪 path=" + so.getAbsolutePath()
+                        + " size=" + so.length() + " md5=" + BuiltinSo.md5(so));
+                InjectLog.w(ctx, "builtin lib path=" + so.getAbsolutePath() + " size=" + so.length());
+                summaryAsset = e.file;
+                summaryAbi = so.getAbsolutePath().contains("/mcmod/") ? "?" : "已导出";
             }
             describeElf(so);
             try { so.setReadable(true, false); } catch (Throwable ignored) { }
@@ -296,11 +335,14 @@ public final class SoBootstrap {
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] LOAD begin " + so.getName());
                 loadOne(ctx, so);
                 ok++;
-                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] load OK " + so.getName());
+                LOADED.add(so.getName() + "（" + so.length() + "B）");
+                App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] load OK " + so.getName()
+                        + " size=" + so.length());
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] LOAD OK");
             } catch (Throwable t) {
                 App.log("SoBootstrap: [" + (i + 1) + "/" + total + "] load FAILED", t);
                 InjectLog.w(ctx, "[" + (i + 1) + "/" + total + "] LOAD FAILED: " + t);
+                FAILED.add(so.getName() + "（" + t + "）");
                 if (stopOnFail) {
                     App.log("SoBootstrap: chain 模式，第 " + (i + 1) + " 个失败 -> 停止后续加载");
                     InjectLog.w(ctx, "chain: 第 " + (i + 1) + " 个失败，停止后续");
@@ -330,11 +372,14 @@ public final class SoBootstrap {
                     InjectLog.w(ctx, "[par " + (idx + 1) + "/" + total + "] LOAD begin " + so.getName());
                     loadOne(ctx, so);
                     ok.incrementAndGet();
-                    App.log("SoBootstrap: [par " + (idx + 1) + "/" + total + "] load OK " + so.getName());
+                    LOADED.add(so.getName() + "（" + so.length() + "B）");
+                    App.log("SoBootstrap: [par " + (idx + 1) + "/" + total + "] load OK " + so.getName()
+                            + " size=" + so.length());
                     InjectLog.w(ctx, "[par " + (idx + 1) + "/" + total + "] LOAD OK");
                 } catch (Throwable th) {
                     App.log("SoBootstrap: [par " + (idx + 1) + "/" + total + "] load FAILED", th);
                     InjectLog.w(ctx, "[par " + (idx + 1) + "/" + total + "] LOAD FAILED: " + th);
+                    FAILED.add(so.getName() + "（" + th + "）");
                 } finally {
                     latch.countDown();
                 }
@@ -444,6 +489,41 @@ public final class SoBootstrap {
             App.log("SoNative: bridge 不可用，退回 System.load " + name);
         }
         System.load(path);
+    }
+
+    /**
+     * 全量结果的单页摘要：success/fail 一眼能看完，并落 cache/log/load-summary.txt，
+     * 跟着「导出日志」的 zip 一起带走；失败原因逐条列出。
+     */
+    private static void writeSummary(Context ctx, String fatal) {
+        java.io.PrintWriter out = null;
+        try {
+            java.io.File f = new java.io.File(LogStore.dir(ctx), "load-summary.txt");
+            out = new java.io.PrintWriter(new java.io.OutputStreamWriter(
+                    new java.io.FileOutputStream(f, false), "UTF-8"), false);
+            out.println("# 分身内动态库加载摘要  " + new java.util.Date());
+            out.println("进程：pid=" + Process.myPid() + "，位数=" + (Process.is64Bit() ? "64 位" : "32 位")
+                    + "，主架构=" + (Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "?")
+                    + "，加载方案=" + (isLspEngine(ctx) ? "LSP 模块" : "外挂 dlopen/xDL"));
+            out.println("目标应用：" + ctx.getSharedPreferences("launcher_prefs", Context.MODE_PRIVATE)
+                    .getString("saved_package", "未选择"));
+            out.println("内置库导出：" + (summaryAsset.isEmpty() ? "未使用内置库" : summaryAsset));
+            if (fatal != null) out.println("结论：" + fatal);
+            else out.println("结论：" + (FAILED.isEmpty() ? "全部加载成功" : "有库加载失败，见下方错误"));
+            out.println("统计：成功 " + LOADED.size() + " 个，失败 " + FAILED.size()
+                    + " 个，跳过 " + SKIPPED.size() + " 个");
+            for (String s : LOADED) out.println("  [成功] " + s);
+            for (String s : SKIPPED) out.println("  [跳过] " + s);
+            for (String s : FAILED) out.println("  [失败] " + s);
+            out.flush();
+            App.log("SoBootstrap: 摘要 -> " + f.getAbsolutePath() + " 成功=" + LOADED.size()
+                    + " 失败=" + FAILED.size() + " 跳过=" + SKIPPED.size());
+            if (!FAILED.isEmpty()) App.log("SoBootstrap: 错误清单=" + FAILED);
+        } catch (Throwable t) {
+            App.log("SoBootstrap: 写 load-summary.txt 失败", t);
+        } finally {
+            if (out != null) try { out.close(); } catch (Throwable ignored) { }
+        }
     }
 
     /** 载入后自检：maps + linker soinfo 两边都打出来，方便核对该库到底以什么名字存在 */

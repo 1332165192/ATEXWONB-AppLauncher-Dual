@@ -314,6 +314,7 @@ public class SettingsPage {
 
     /** 点一下日志行：把 cache/log 下的日志 + maps 打成 zip（仅存储、不压缩），再走系统分享 */
     private void exportLog() {
+        App.log("日志导出：开始，收集 cache/log 下的文本与 maps");
         java.util.List<File> srcs = new java.util.ArrayList<>();
         java.util.Set<String> names = new java.util.HashSet<>();
         File dir = LogStore.dir(act);
@@ -395,9 +396,11 @@ public class SettingsPage {
                 try { zos.finish(); } catch (Throwable ignored) { }
                 try { zos.close(); } catch (Throwable ignored) { }
             }
-            App.log("exportLog: " + out.getAbsolutePath() + " " + out.length() + "B entries=" + srcs.size());
+            App.log("日志导出：成功，压缩包=" + out.getAbsolutePath() + "，大小=" + out.length()
+                    + " 字节，共 " + srcs.size() + " 份文本/映射");
+            App.log("日志导出：包内清单=" + names);
         } catch (Throwable t) {
-            App.log("exportLog: 打 zip 失败 out=" + out, t);
+            App.log("日志导出：失败，原因=" + t + "，输出=" + (out == null ? "未生成" : out.getAbsolutePath()), t);
             toastExportFail("打包失败：" + t + "  out=" + (out == null ? "null" : out.getAbsolutePath()));
             return;
         }
