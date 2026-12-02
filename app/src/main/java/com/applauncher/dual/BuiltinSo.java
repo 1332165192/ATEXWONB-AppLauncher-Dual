@@ -21,9 +21,12 @@ public final class BuiltinSo {
     public static final String ASSET = "libmcmod.so";
     public static final String DISPLAY = ASSET + " (内置)";
 
+    /** 按架构分目录存放：assets/mcmod/<abi>/libmcmod.so；根目录那份作为兜底 */
+    private static final String ABI_DIR = "mcmod";
+
     private static final String PREFS = "launcher_prefs";
     private static final String KEY_SOURCE = "so_source";     // builtin | custom
-    private static final String KEY_SEALED = "builtin_sealed_ver";
+    private static final String KEY_SEALED = "builtin_sealed_tag"; // 版本@架构
     private static final String KEY_NAME = "saved_so_name";
 
     private BuiltinSo() {}
@@ -58,20 +61,48 @@ public final class BuiltinSo {
         return new File(SoStore.soDir(ctx), ASSET);
     }
 
-    /** 保证 libso 里有一份最新的内置库；apk 升级后按版本号覆盖 */
+    /** 当前进程架构在 assets 里对应的内置库路径；没有对应架构就用根目录那份（老包兼容） */
+    public static String assetForProcess(Context ctx) {
+        boolean is64 = true;
+        try { is64 = android.os.Process.is64Bit(); } catch (Throwable ignored) { }
+        String[] abis;
+        try { abis = android.os.Build.SUPPORTED_ABIS; } catch (Throwable t) { abis = new String[0]; }
+        if (abis == null) abis = new String[0];
+        for (String abi : abis) {
+            if (abi == null) continue;
+            if (!is64 && is64Only(abi)) continue;
+            String p = ABI_DIR + "/" + abi + "/" + ASSET;
+            try {
+                InputStream in = ctx.getAssets().open(p);
+                in.close();
+                return p;
+            } catch (Throwable ignored) { }
+        }
+        return ASSET;
+    }
+
+    private static boolean is64Only(String abi) {
+        return "arm64-v8a".equals(abi) || "x86_64".equals(abi)
+                || "mips64".equals(abi) || "riscv64".equals(abi);
+    }
+
+    /** 保证 libso 里有一份最新的内置库；apk 升级/切架构后按版本号覆盖 */
     public static File ensure(Context ctx) {
         File dst = file(ctx);
         long ver = apkVersion(ctx);
+        String asset = assetForProcess(ctx);
+        // 版本 + 来源架构都参与标记，换架构后必定重新释放
+        String sealed = ver + "@" + asset;
         SharedPreferences p = prefs(ctx);
         cleanupLegacyTemp(ctx);
         try {
-            if (dst.isFile() && dst.length() > 0 && p.getLong(KEY_SEALED, -1L) == ver) {
+            if (dst.isFile() && dst.length() > 0 && sealed.equals(p.getString(KEY_SEALED, ""))) {
                 return dst;
             }
-            long n = copyAsset(ctx, dst);
-            p.edit().putLong(KEY_SEALED, ver).putString(KEY_NAME, DISPLAY).apply();
-            App.log("BuiltinSo: asset " + ASSET + " -> " + dst.getAbsolutePath()
-                    + " (" + n + " bytes) ver=" + ver);
+            long n = copyAsset(ctx, asset, dst);
+            p.edit().putString(KEY_SEALED, sealed).putString(KEY_NAME, DISPLAY).apply();
+            App.log("BuiltinSo: asset " + asset + " -> " + dst.getAbsolutePath()
+                    + " (" + n + " bytes) ver=" + sealed);
             return dst;
         } catch (Throwable t) {
             App.log("BuiltinSo: release FAILED", t);
@@ -97,10 +128,10 @@ public final class BuiltinSo {
         }
     }
 
-    private static long copyAsset(Context ctx, File dst) throws Exception {
+    private static long copyAsset(Context ctx, String asset, File dst) throws Exception {
         File dir = dst.getParentFile();
         if (dir != null && !dir.isDirectory()) dir.mkdirs();
-        InputStream in = ctx.getAssets().open(ASSET);
+        InputStream in = ctx.getAssets().open(asset);
         FileOutputStream out = new FileOutputStream(dst, false);
         byte[] buf = new byte[65536];
         long total = 0;
