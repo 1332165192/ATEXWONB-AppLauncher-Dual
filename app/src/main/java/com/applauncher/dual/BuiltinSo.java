@@ -65,12 +65,25 @@ public final class BuiltinSo {
     public static String assetForProcess(Context ctx) {
         boolean is64 = true;
         try { is64 = android.os.Process.is64Bit(); } catch (Throwable ignored) { }
+        java.util.ArrayList<String> cand = new java.util.ArrayList<>();
+        // 进程真实 ABI 以 applicationInfo.primaryCpuAbi 为准：
+        // 设备 abilist 里 x86_64 排第一不代表本 App 跑在 x86_64，
+        // 转译/ houdini 场景下 App 实际是 arm64，用设备列表会挑错架构。
+        try {
+            Object ai = ctx.getApplicationInfo();
+            java.lang.reflect.Field f = ai.getClass().getField("primaryCpuAbi");
+            String primary = (String) f.get(ai);
+            if (primary != null && primary.length() > 0) cand.add(primary);
+        } catch (Throwable ignored) { }
         String[] abis;
         try { abis = android.os.Build.SUPPORTED_ABIS; } catch (Throwable t) { abis = new String[0]; }
         if (abis == null) abis = new String[0];
         for (String abi : abis) {
             if (abi == null) continue;
             if (!is64 && is64Only(abi)) continue;
+            if (!cand.contains(abi)) cand.add(abi);
+        }
+        for (String abi : cand) {
             String p = ABI_DIR + "/" + abi + "/" + ASSET;
             try {
                 InputStream in = ctx.getAssets().open(p);
