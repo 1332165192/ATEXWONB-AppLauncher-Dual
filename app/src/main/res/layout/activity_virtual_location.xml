@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="#FF121316">
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="虚拟定位"
+        android:textColor="#FFEDEFF2"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="16dp" />
+
+    <TextView
+        android:id="@+id/tv_vloc_target"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="目标: -"
+        android:textColor="#FF7B828B"
+        android:textSize="11sp"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="2dp"
+        android:paddingBottom="8dp" />
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:minHeight="220dp">
+
+        <com.amap.api.maps2d.MapView
+            android:id="@+id/map"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <TextView
+            android:id="@+id/tv_map_hint"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_marginTop="10dp"
+            android:background="#CC000000"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="6dp"
+            android:text="点击地图任意位置即可选点"
+            android:textColor="#FFD8DEE6"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/tv_map_nopic"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:gravity="center"
+            android:text="无图模式\n直接填写下方经纬度"
+            android:textColor="#FF7B828B"
+            android:textSize="14sp"
+            android:visibility="gone"
+            android:background="#FF121316" />
+    </FrameLayout>
+
+    <Switch
+        android:id="@+id/sw_map"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginStart="16dp"
+        android:layout_marginEnd="16dp"
+        android:layout_marginTop="8dp"
+        android:text="地图选点（有图模式）"
+        android:textColor="#FFEDEFF2"
+        android:textSize="14sp"
+        android:textOff="关"
+        android:textOn="开"
+        android:checked="true" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="4dp">
+
+        <EditText
+            android:id="@+id/et_lat"
+            android:layout_width="0dp"
+            android:layout_height="46dp"
+            android:layout_weight="1"
+            android:background="@drawable/bg_btn_flat"
+            android:hint="纬度 latitude"
+            android:inputType="numberDecimal|numberSigned"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textColor="#FFEDEFF2"
+            android:textColorHint="#FF7B828B"
+            android:textSize="14sp" />
+
+        <EditText
+            android:id="@+id/et_lng"
+            android:layout_width="0dp"
+            android:layout_height="46dp"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_flat"
+            android:hint="经度 longitude"
+            android:inputType="numberDecimal|numberSigned"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:textColor="#FFEDEFF2"
+            android:textColorHint="#FF7B828B"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/btn_save"
+            android:layout_width="wrap_content"
+            android:layout_height="46dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/bg_btn_filled"
+            android:minWidth="76dp"
+            android:text="保存"
+            android:textColor="#FFFFFFFF"
+            android:textSize="15sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/tv_vloc_state"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:paddingTop="8dp"
+        android:paddingBottom="14dp"
+        android:textColor="#FF7B828B"
+        android:textSize="11sp"
+        android:text="" />
+</LinearLayout>
